@@ -1,181 +1,234 @@
-# Tier 1 Plugin Rules & Architecture Contract (`ESP32-PluginKernel` Family)
+# Tier 1 Plugin Architectural & Coding Contract (`PLUGIN_RULES.md`)
 
-Every plugin added to this firmware **must** adhere to the following architectural, lifecycle, hardware-pin arbitration, concurrency, Doxygen documentation, and cross-kernel portability rules so that any plugin can be added, removed, or dropped unchanged into **`ESP32-PluginKernel` (Main)**, **`ESP32-PluginKernelLite` (Lite)**, **`ESP32-PluginKernelEdge` (Edge)**, **`ESP32-PluginKernalNano` (Nano)**, or **`ESP32-PluginKernelPico` (Pico)** without modifying any Tier 0 kernel files.
+Every `.cpp` plugin in **`plugins/`** (`core/`, `comms/`, `drivers/`, `features/`, `interfaces/`) drops directly into `ESP32_PluginKernel/` and compiles across **any** of the 5 contiguous kernel tiers (`Pico`, `Nano`, `Edge`, `Lite`, or `Hub`) and **any** ESP32 silicon family without editing kernel code.
 
----
-
-## 1. File, Cross-Kernel Portability & Isolation Rules
-1. **Self-Contained Modules:** Each plugin lives in its own `.cpp` file (plus an optional `.hpp` **only** if a specific external caller needs direct typed wrappers).
-2. **Zero Core Edits:** Adding, removing, or replacing a plugin must **never** require changes to `ESP32_PluginKernel*.ino`, `plugin_kernel.hpp`, or `plugin_kernel*.cpp`.
-3. **Uniform `#include "plugin_kernel.hpp"` (Zero `#ifdef`s):** Every Tier 1 plugin **must** simply write `#include "plugin_kernel.hpp"` at the top of the file. Each kernel project folder (`ESP32-PluginKernel`, `ESP32-PluginKernelLite`, `ESP32-PluginKernelEdge`, `ESP32-PluginKernalNano`, `ESP32-PluginKernelPico`) provides its own `plugin_kernel.hpp` exposing the exact same `pk::*`, `kernel.*`, and `DEFINE_PLUGIN(...)` contract, so plugins require zero `#if` / `#ifdef` directives and automatically adapt to whichever kernel folder they are dropped into.
-4. **Zero Cross-Plugin Coupling:**
-   - A plugin must **never** `#include` another plugin's `.hpp` file.
-   - A plugin must **never** reference another plugin's C++ symbols, structs, or globals directly.
-   - All inter-plugin and cross-node communication must go through the Tier 0 kernel (`postEvent`, `subscribeEvent`, `callFunction`, `getSetting*`, `updateTelemetry`, `kernel.log`).
-5. **Private File Scope:** Keep all plugin variables, helper functions, tasks, and lifecycle callbacks inside an anonymous `namespace { ... }` so nothing leaks into the global linker namespace.
-6. **Full Doxygen Documentation:** Every file, struct, constant, helper function, hook, telemetry callback, and lifecycle function **must** include Doxygen comments (`/** @file ... */`, `@brief`, `@param`, `@return`, `///<`). Comments are completely stripped at compile time and add zero Flash or SRAM overhead.
----
-
-## 2. Mandatory Plugin Definition & Metadata
-1. **Top-of-File Constants:** Define the plugin's identity constants at the top of the file:
-   - `constexpr const char* kPluginName = "my_plugin"; ///< Base plugin identifier`
-   - `constexpr uint8_t     kVerMain    = 1;           ///< Semantic major version`
-   - `constexpr uint8_t     kVerMinor   = 0;           ///< Semantic minor version`
-   - `constexpr uint8_t     kVerStep    = 0;           ///< Semantic patch/step version`
-2. **Mandatory `DEFINE_PLUGIN` Macro:** Every plugin must register at file scope (outside `namespace { ... }`) using:
-   - `DEFINE_PLUGIN(kPluginName, kVerMain, kVerMinor, kVerStep, onRegister, onBegin, onEnd);`
-   - Omitting `name`, `version` (`main.minor.step`), `onRegister`, `onBegin`, or `onEnd` is forbidden.
-   - Always use the local `plugin.name` and `plugin.version` fields provided by `DEFINE_PLUGIN` rather than repeating hardcoded strings.
-3. **Duplicate Plugin Name Auto-Numbering:**
-   - If multiple `.cpp` files in the same sketch share the same `kPluginName` (for example, duplicating `uart_lite.cpp` as `uart_lite_2.cpp` to run two UART links on one ESP32), the kernel automatically suffixes `plugin.name` (`"uart_lite_2"`, `"uart_lite_3"`, etc.) before `onRegister` runs.
-   - Always reference `plugin.name` dynamically at runtime rather than hardcoding `kPluginName` inside callbacks or tag hashes.
-4. **No Manual Boot-Order Numbers:** Plugins must **never** hardcode boot priorities. Main, Lite, and Edge automatically classify and sort boot order during Phase 1 (`initAllPlugins`) based on capabilities declared in `onRegister(ctx)`:
-   - **`STORAGE` (`10`)**: Exposes `storage.load` / `storage.save` hooks
-   - **`LOGGING` (`20`)**: Calls `ctx.registerLogSink(...)`
-   - **`DRIVER` (`30`)**: Emits local events or exposes settings/functions/telemetry without subscribing to events
-   - **`FEATURE` (`40`)**: Both produces data/events and subscribes to events
-   - **`INTERFACE` (`50`)**: Subscribes to events/telemetry without emitting local events
-   - *(Plugins within the same tier are sorted alphabetically by `plugin.name`; Nano and Pico execute in registration order with zero sorting overhead.)*
+Follow these **8 mandatory rules** so your plugin compiles, boots, keeps safe defaults, or parks honestly on every board.
 
 ---
 
-## 3. Strict 3-Phase Lifecycle Rules
-1. **Phase 1 — `esp_err_t onRegister(pk::PluginContext& ctx)`:**
-   - **Allowed:** Declare settings (`exposeSetting`), events (`registerEventEmitter`, `subscribeEvent`, `subscribeAllEvents`), hooks (`exposeFunction`), telemetry (`exposeTelemetry`), and log sinks (`registerLogSink`).
-   - **Forbidden:** Do **not** claim GPIO pins, initialize hardware buses, start Wi-Fi, spawn FreeRTOS tasks, or read NVS-persisted settings here (NVS values have not loaded yet).
-   - **Log Sinks Only:** If the plugin is a `LOGGING` sink, allocate its internal queue/mutex in `onRegister` so the kernel's one-shot early-boot log flush at the end of `initAllPlugins()` is captured immediately.
-2. **Phase 2 — `esp_err_t onBegin(pk::PluginContext& ctx)`:**
-   - **Allowed:** Claim GPIO/bus pins (`ctx.claimPin(...)`), claim shared-bus addresses (e.g., `"i2c_bus.claimAddr"`), initialize hardware peripherals, read NVS-loaded settings, register custom log severities via `"logging.addLevel"`, and spawn FreeRTOS tasks.
-   - **Conflict Handling (Registered-But-Disabled):** If `ctx.claimPin(...)` or a bus address claim fails, **return `ESP_ERR_INVALID_STATE` immediately** without spawning tasks. The kernel automatically rolls back any partial pin claims, keeps the plugin registered (so NVS and Web UI can still edit its pins/addresses), and marks it disabled (`started = false`, `hasConflict = true`).
-   - **Self-Healing Auto-Recovery:** Whenever a setting changes at runtime (via Web UI, NVS, or `SET|...` federation), Main, Lite, and Edge automatically re-run `onBegin(ctx)` on all conflicted plugins and enable them the instant the collision is resolved.
-   - **Task Tracking:** Every FreeRTOS task created in `onBegin(ctx)` **must** clamp its core via `kernel.resolveCore(desiredCore)` and register via `ctx.registerTaskStack("Descriptive Stack Name", coreId, taskHandle)`.
-3. **Phase 3 — `esp_err_t onEnd(pk::PluginContext& ctx)`:**
-   - **Mandatory Cleanup:** Stop and delete any FreeRTOS tasks spawned by the plugin (`vTaskDelete`), delete queues/mutexes, detach interrupts, drive hardware outputs to a safe/off state, and call `ctx.releaseAllPins()` (the kernel also enforces `ctx.releaseAllPins()` automatically after `onEnd(ctx)`).
-   - Reset all task/queue handles to `nullptr` so `onBegin(ctx)` can cleanly restart the plugin later.
----
+## 1. Zero Cross-Includes & Single Header Contract
+* **Include Only `"plugin_kernel.hpp"` and Standard/ESP-IDF/Arduino Libraries:** Never `#include` another plugin's `.cpp` or `.hpp`. (Wire framing helpers like `pk_wire.hpp` are shared utilities, not plugins.)
+* **Communicate Through the Kernel Only:**
+  * Use **Events** (`ctx.registerEventEmitter(...)`, `ctx.subscribeEvent(...)`, `pk::postEvent(...)`) for decoupled notifications.
+  * Use **Function Hooks** (`ctx.exposeFunction(...)`, `pk::hasFunction(...)`, `pk::callFunction(...)`) for optional calls (for example, checking `pk::hasFunction("i2c_bus.lock")` with a standalone fallback).
+* **Never Pass Raw `fromLink` Integers to `Hub`:** Transports normalize peer identity once via `pk::makeChildId(transportTag, localAddr, out)`.
 
-## 4. Hardware GPIO Pin & Shared Bus Rules
-1. **Claim Every Hardware Pin:** Never call `pinMode()`, `Wire.begin()`, `SPI.begin()`, or `Serial1/2.begin()` before claiming all required GPIO pins via `ctx.claimPin(gpio, purpose, sharedBus)`.
-   - Pass `gpio < 0` (e.g., `-1`, or `255` mapped to `-1` when using `uint8_t` settings) to represent a disabled/unassigned pin (`claimPin` treats `< 0` as a valid no-op and returns `true`).
-2. **Exclusive vs. Shared Bus Pins:**
-   - **Exclusive Pins (`sharedBus = false`, default):** Used for digital outputs, PWM, dedicated inputs, UART `RX`/`TX`, and SPI Chip Select (`CS`) pins. Only one plugin may own an exclusive pin at a time.
-   - **Shared Bus Pins (`sharedBus = true`):** Used for multi-device buses (`I2C SDA/SCL`, `SPI MOSI/MISO/SCK`). Multiple plugins may claim the same pin only when **all** claimants specify `sharedBus = true`.
-3. **Bus Locking (`ctx.lockPin` / `ctx.unlockPin`):**
-   - When multiple plugins share a bus pin (`sharedBus = true`), wrap hardware bus transactions with `ctx.lockPin(busGpio)` and `ctx.unlockPin(busGpio)` (or the bus arbiter's `"i2c_bus.lock"` / `"spi_bus.lock"` hooks) so Core 0 and Core 1 tasks never collide mid-transfer.
-4. **Bus-Arbiter Plugins (`i2c_bus`, `spi_bus`):**
-   - Multi-device buses should use a dedicated `DRIVER` plugin (`i2c_bus.cpp`, `spi_bus.cpp`) to initialize `Wire` / `SPI` once and arbitrate device addresses (e.g., 7-bit I2C addresses) via hooks so individual sensor plugins (`mpu6050.cpp`, `ina219.cpp`) remain completely decoupled.
+### `ctx.dependsOn(...)` vs. `pk::hasFunction(...)`
+* **Default to `pk::hasFunction(...)`:** Keeps a plugin runnable from `Pico` to `Hub` with a fallback.
+* **Use `ctx.dependsOn("base_name")` only for hard requirements:** Call it in `onRegister(ctx)` with a base name literal (matches `"base_name"` and auto-numbered `"base_name_2"`). Do **not** rely on `Edge`'s 5-tier boot sort—`Pico` and `Nano` run registration order.
+* **Slot limits:** `Pico` and `Nano` hold `2` dependencies per plugin; `Edge`, `Lite`, and `Hub` hold `4`. `dependsOn(...)` returns `false` when full instead of overwriting slot `0`.
+* **Avoid cycles:** `A -> B -> A` leaves both plugins parked.
 
----
+## 2. Zero Preprocessor `#ifdef` Directives
+* **Never use `#ifdef CONFIG_IDF_TARGET_*`, `#ifdef ARDUINO_*`, or tier `#ifdef`s inside plugins.**
+* Use the kernel's `constexpr` / `if constexpr` helpers and capability queries instead:
+  * **CPU Cores:** Pass preferred cores through `kernel.resolveCore(1)` (or `ctx.spawnTask(...)`, which clamps automatically) so single-core chips (`ESP32-C3`, `C6`, `C2`, `H2`, `S2`) never fault.
+  * **UART Ports:** `resolveSerial(...)` is not in core. Configure `HardwareSerial&` + RX/TX pins in Section 1 of your transport plugin (or an optional board-helper header).
+  * **GPIO Validation:** Validate pins with `kernel.isValidGpio(pin, needsOutput)` or `ctx.claimPin(pin, purpose, sharedBus)`.
+  * **Capability Queries:** Prefer `pk::hasLocalSettings()`, `pk::hasLocalTelemetry()`, `pk::hasAsyncEvents()`, and `pk::canRelayUpstream()` over branching on tier names.
 
-## 5. Naming, Type Matching & Auto-Prefixing Rules
-1. **Exact `SettingType` Pointer Matching:** The C++ variable passed to `ctx.exposeSetting(...)` **must** match the `SettingType` enum (`BOOL` -> `bool`, `U8` -> `uint8_t`, `U16` -> `uint16_t`, `U32` -> `uint32_t`, `FLOAT`/`SECONDS` -> `float`, `STRING` -> `String`).
-2. **Local Keys Only:** Pass **unprefixed** local names to `ctx.exposeSetting(...)`, `ctx.exposeFunction(...)`, and `ctx.exposeTelemetry(...)` (e.g., `"enabled"`, `"pin"`). Main, Lite, and Edge automatically prefix them as `"<plugin.name>.<localKey>"`.
-3. **External Calls Use Full Prefixed Keys:** When reading another plugin's setting, calling a hook, or updating telemetry, always use `"<pluginName>.<localKey>"` (e.g., `"kernel.deviceName"`, `"logging.addLevel"`, `"uart_bridge.nanoDigitalWrite"`).
-4. **Device Identity:** Never hardcode board/device names or kernel names. Always read **`kernel.name`** (editable friendly name), **`kernel.coreName`** (variant identifier), and **`kernel.version`**.
----
+## 3. Learner-Friendly File Layout (User Settings at Top)
+* Every plugin `.cpp` follows the same 3-section layout inside an anonymous `namespace { ... }`:
+  1. **Section 1: User-Configurable Settings** — Editable `constexpr` defaults at the top.
+  2. **Section 2: Overrides of Earlier Tier Functions** — Explicitly empty (only contiguous tiers call `replaceOp(...)`).
+  3. **Section 3: New Capabilities Added Here** — State, helpers, and lifecycle callbacks.
+* Keep plugin state and helpers `static` or inside the anonymous `namespace` to avoid linker collisions.
 
-## 6. Concurrency, Core Pinning, Anti-Echo & Memory Rules
-1. **Single-Core & Dual-Core Safe Pinning:**
-   - **Core 0 (`PRO_CPU`)**: Wi-Fi, HTTP/WebSocket servers, async logging I/O, and slow UART/network tasks.
-   - **Core 1 (`APP_CPU`)**: Real-time deterministic control, GPIO/PWM outputs, sensor sampling, and event handlers.
-   - Always pass `kernel.resolveCore(desiredCore)` to `xTaskCreatePinnedToCore(...)` so tasks targeting Core 1 automatically clamp to Core 0 on single-core chips (`ESP32-C3`, `ESP32-C6`, `ESP32-S2`) without panicking.
-2. **Non-Blocking Event Handlers:** Callbacks passed to `subscribeEvent` / `subscribeAllEvents` execute on the shared event dispatcher (or synchronously on Edge and Pico). They must **never** call `delay()`, block on network/flash I/O, or spin-wait.
-3. **Anti-Echo Event Tagging (`sourceTag`):**
-   - Transport or bridge plugins that both subscribe to local events (`subscribeEvent` / `subscribeAllEvents`) and inject incoming remote events (`postEvent` / `postEventByName`) **must** register with a non-zero `subscriberTag` (derived from `plugin.name`) and pass that exact same `sourceTag` when posting received remote events.
-   - The kernel automatically skips any subscriber whose `subscriberTag == evt.sourceTag`, preventing infinite ping-pong loops while still forwarding events across multi-hop hubs.
-4. **Safe Cross-Plugin Hooks:** Always check `pk::hasFunction("target.func")` or supply a safe `fallback` to `pk::callFunction(...)` so the plugin works cleanly even if the target plugin is removed or running on a slim kernel variant.
-5. **Zero-Heap Hot Paths:** Avoid dynamic heap allocation (`new`, `malloc`, `String` concatenation loops) inside high-frequency sensor loops or event handlers. Use fixed-size `char` buffers and stack-allocated `kernel.log(...)` streams.
+## 4. Duplicate-Plugin Safe Naming & Direct C++ Defaults
+* **Use the registered name, not a hardcoded string:** Capture `ctx.manifest()` in `begin(ctx)` (or use `ctx.manifest()->name` when non-null) for logs and hooks. When a plugin is copied twice, the kernel renames the second instance (`name_2`, `name_3`) before `onRegister(ctx)` runs.
+* **Initialize bound C++ variables directly:** On `Pico` and `Nano`, `exposeSetting(...)` returns `false` and leaves your variable untouched. Match the C++ initializer to `defaultVal` and keep the matching `SettingType` (`uint8_t` for `U8`, `uint16_t` for `U16`, `float` for `FLOAT`).
+## 5. Split Tier Gates & Re-Entrant 3-Phase Lifecycle
+Both tier gates default to `pk::KernelTier::PICO` (omitting either is identical to `PICO`) and tighten monotonically via `max(...)`:
+* **`ctx.requireLocalTier(tier)`:** Minimum on-chip tier (`localTier() >= minLocalTier`). Call this **first** in `onRegister(ctx)`. If `localTier() < minLocalTier` at boot, the kernel logs `WARN` and boot-skips the plugin without burning a `kMaxPlugins` slot.
+* **`ctx.requireReachableTier(tier)`:** Minimum `effectiveTier() = max(localTier(), networkTier())`. Reserve it for plugins with no standalone job.
 
----
+Implement three non-blocking callbacks and register them with `DEFINE_PLUGIN(...)`:
 
-## 7. Multi-Node Federation & Nano Proxy Rules
-1. **Automatic Capability Discovery:** On Main, Lite, and Edge, `uart_bridge` streams `CAP_NODE`, `CAP_PLG`, `CAP_PIN`, `CAP_EVT`, `CAP_SET`, `CAP_TEL`, `CAP_FN`, and `CAP_END` automatically via `kernel.syncCapabilities(...)`. Plugins do not need custom discovery code.
-2. **Remote Nano GPIO & Command Hooks:** Primary plugins can control any connected `ESP32-PluginKernalNano` or `ESP32-PluginKernelPico` satellite without custom UART parsing by calling `uart_bridge` hooks:
-   - `pk::callFunction("uart_bridge.nanoPinMode", gpio, mode)` (`0`=INPUT, `1`=OUTPUT, `2`=INPUT_PULLUP, `3`=INPUT_PULLDOWN)
-   - `pk::callFunction("uart_bridge.nanoDigitalWrite", gpio, level)` (`0` or `1`)
-   - `pk::callFunction("uart_bridge.nanoAnalogWrite", gpio, duty)` (`0..255`)
-   - `pk::callFunction("uart_bridge.nanoDigitalRead", gpio)` / `pk::callFunction("uart_bridge.nanoAnalogRead", gpio)` (triggers readback and returns latest cached value; also emits `"NANO_PIN_VALUE"`)
-   - `pk::callFunction("uart_bridge.nanoCmd", cmdId, arg)` (invokes `"onCmd"` hook on Nano/Pico)
-3. **Nano/Pico-Resident Plugins:** Plugins compiled into `ESP32-PluginKernalNano` or `ESP32-PluginKernelPico` should expose at most one local `"onCmd"` hook for `C|cmdId|arg` commands and report events/faults via `pk::emitNanoEvent(sink, evtId, val)` and `pk::emitNanoFault(sink, code, arg)`.
+1. **`onRegister(pk::PluginContext& ctx)` (Runs Once at Boot):**
+   * Call `requireLocalTier(...)` / `requireReachableTier(...)` / `dependsOn(...)`, then register settings, telemetry, events, hooks, and log sinks.
+   * **Do not touch GPIOs, `Wire`, `SPI`, `Serial`, or spawn tasks here.**
+2. **`begin(pk::PluginContext& ctx)` (Re-Entrant Start):**
+   * Capture `ctx.manifest()`, claim pins, attach ISRs, initialize peripherals, and start timers or tasks.
+   * Return `ESP_FAIL` if a required pin or resource fails.
+3. **`end(pk::PluginContext& ctx)` (Re-Entrant Stop):**
+   * Cancel timers (`ctx.cancelTimer`), stop tasks (`ctx.stopTask`), detach ISRs (`ctx.detachPinISR`), call `ctx.releaseAllPins()`, and reset local handles.
+   * Event subscribers and hooks are gated by `ownerIdx` (`0xFF` = core/non-plugin): parked plugins stop receiving callbacks without unsubscribing and resume on the next `begin()`.
+   * Shutdown stops dependants before providers.
 
----
+## 6. GPIO Ownership, Shared Buses & ISR Safety
+* **Claim Before Driving:** Claim every GPIO via `ctx.claimPin(gpio, "Human Label", sharedBus)` before calling `pinMode`, `digitalWrite`, or `.begin(...)`.
+* **Shared I2C/SPI Buses:** Pass `sharedBus = true` and wrap transactions in `ctx.lockPin(gpio)` / `ctx.unlockPin(gpio)` (or `pk::ScopedBusLock` on `Nano`+).
+* **Interrupt Handlers (`IRAM_ATTR`):**
+  * Keep ISRs short, mark them `IRAM_ATTR`, and never log, allocate, or take blocking mutexes inside an ISR.
+  * Call `pk::postEventFromISR(...)` inside ISRs (returns `false` below `Lite`; drains in `pk_lite_evt` on `Lite` and `Hub`).
 
-## 8. Logging Rules
-1. **Unified Kernel Logger:** Always emit logs through `kernel.log(level, plugin.name) << ...` (or `printf`-style `kernel.log(level, plugin.name, fmt, ...)`). Never call `Serial.print()` directly outside a `LOGGING` sink plugin.
-2. **Domain Severity Registration:** Plugins may define custom severity tags (e.g., `"FAULT"`, `"CAN"`, `"AUDIT"`) during `onBegin(ctx)` using the `0–255` scale (`0` = critical, `255` = verbose):
-   - `if (pk::hasFunction("logging.addLevel")) { pk::callFunction("logging.addLevel", reinterpret_cast<uintptr_t>("FAULT"), 10); }`
----
+## 7. Anti-Echo Event Tagging (`sourceTag`) & `remoteOnly`
+* Transport plugins injecting remote events must pass a per-link non-zero `sourceTag` to `pk::postEvent(...)` / `pk::postEventByName(...)` and pass that same `subscriberTag` to `ctx.subscribeEvent(...)` / `ctx.subscribeAllEvents(...)`.
+* Mark local-only events with `ctx.registerEventEmitter("NAME", true)` so bridges on `Nano`+ can suppress upstream forwarding (`pk::isEventRemoteOnly(id)`).
+* Never point two equal `Pico` peers' `setUpstreamRelay(...)` at each other.
 
-## 9. Copy-Paste Tier 1 Plugin Template
+## 8. Full Doxygen Documentation Standard
+* Include a top-of-file `@file`, `@brief`, and `@details` block listing minimum local/reachable tiers, settings (`<plugin>.<key>`), telemetry (`<plugin>.<key>`), events, and hooks.
+* Add `@brief`, `@param`, and `@return` tags to helpers and lifecycle callbacks.
+
+## 9. Complete Reference Plugin Template (`plugins/drivers/example_sensor.cpp`)
 
 ```cpp
 /**
- * @file template_plugin.cpp
- * @brief Cross-kernel Tier 1 plugin template compliant with `PLUGIN_RULES.md`.
+ * @file example_sensor.cpp
+ * @brief Tier 1 Driver Plugin: Periodic threshold sensor with configurable pin and interval.
+ *
+ * @details
+ * Runs on any tier (`Pico` through `Hub`); settings and telemetry activate on `Edge`+.
+ * - **Tier Gates:** `minLocalTier = PICO`, `minReachableTier = PICO`
+ * - **Settings (`Edge`+):** `<plugin>.gpio`, `<plugin>.pollMs`, `<plugin>.threshold`
+ * - **Telemetry (`Edge`+):** `<plugin>.raw`
+ * - **Events Emitted:** `SENSOR_HIGH` (when reading >= threshold)
+ * - **Hooks Exposed:** `<plugin>.readNow`
  */
 
 #include "plugin_kernel.hpp"
 
 namespace {
 
-constexpr const char* kPluginName  = "example"; ///< Base plugin identifier (auto-suffixed if duplicated)
-constexpr uint8_t     kVerMain     = 1;         ///< Semantic major version
-constexpr uint8_t     kVerMinor    = 0;         ///< Semantic minor version
-constexpr uint8_t     kVerStep     = 0;         ///< Semantic patch/step version
-constexpr uint8_t     kPinDisabled = 255;       ///< Sentinel for disabled GPIO in U8 settings
+// ============================================================================
+// SECTION 1: USER-CONFIGURABLE SETTINGS (Edit These Defaults If Desired)
+// ============================================================================
 
-bool    s_enabled = true; ///< Runtime enable flag
-uint8_t s_outPin  = 2;    ///< Configurable output GPIO pin
+constexpr const char* kDefaultPluginName = "example_sensor"; ///< Base plugin name
+constexpr uint8_t     kDefaultSensorPin  = 4;                ///< ADC1-safe GPIO pin
+constexpr uint16_t    kDefaultPollMs     = 1000;             ///< Sampling interval (ms)
+constexpr uint16_t    kDefaultThreshold  = 2048;             ///< Trigger threshold (0..4095)
+
+// ============================================================================
+// SECTION 2: OVERRIDES OF EARLIER TIER FUNCTIONS
+// ============================================================================
 
 /**
- * @brief Phase 1 (`onRegister`): exposes settings, telemetry, events, and hooks.
- * @param ctx Plugin capability context.
- * @return `ESP_OK` on successful registration.
+ * @note Intentionally empty. Only contiguous kernel tiers (`nano`..`hub`) call
+ *       `replaceOp(...)`. Plugins keep compiled defaults when optional APIs return `false`.
+ */
+
+// ============================================================================
+// SECTION 3: NEW CAPABILITIES ADDED HERE (State, Helpers, Lifecycle)
+// ============================================================================
+
+uint8_t             s_pin       = kDefaultSensorPin;
+uint16_t            s_pollMs    = kDefaultPollMs;
+uint16_t            s_threshold = kDefaultThreshold;
+uint16_t            s_lastRaw   = 0;
+pk::EventId         s_evtHigh   = pk::kInvalidEvent;
+pk::KernelTimer     s_timer     = nullptr;
+pk::PluginManifest* s_manifest  = nullptr;
+
+/**
+ * @brief Reads the analog sensor pin and stores the latest 12-bit sample.
+ * @return Raw ADC reading (`0..4095`).
+ */
+uint16_t sampleSensor() {
+    s_lastRaw = static_cast<uint16_t>(analogRead(s_pin));
+    return s_lastRaw;
+}
+
+/**
+ * @brief Periodic timer callback that samples the pin and emits `SENSOR_HIGH`.
+ * @param arg Unused timer context pointer.
+ */
+void onPollTimer(void* arg) {
+    (void)arg;
+    const uint16_t val = sampleSensor();
+    if (val >= s_threshold && s_evtHigh != pk::kInvalidEvent) {
+        pk::postEvent(s_evtHigh, 0, static_cast<uintptr_t>(val));
+    }
+}
+
+/**
+ * @brief Callable hook (`<plugin>.readNow`), gated automatically by `ownerIdx`.
+ * @param arg1 Unused.
+ * @param arg2 Unused.
+ * @return Current raw reading (`0..4095`).
+ */
+uintptr_t hookReadNow(uintptr_t arg1, uintptr_t arg2) {
+    (void)arg1;
+    (void)arg2;
+    return static_cast<uintptr_t>(sampleSensor());
+}
+
+/**
+ * @brief Formats the latest sensor reading for `Edge`+ telemetry.
+ * @return Decimal string (for example, `"2140"`).
+ */
+String getTelemetryRaw() {
+    return String(s_lastRaw);
+}
+
+/**
+ * @brief Flags a telemetry warning when `s_lastRaw` reaches `s_threshold`.
+ * @return True if `s_lastRaw >= s_threshold`.
+ */
+bool warnTelemetryRaw() {
+    return s_lastRaw >= s_threshold;
+}
+
+/**
+ * @brief Phase 1: declares tier gates, optional settings/telemetry, events, and hooks.
+ * @param ctx Plugin capability handle.
+ * @return `ESP_OK`.
  */
 esp_err_t onRegister(pk::PluginContext& ctx) {
-    ctx.exposeSetting("Feature", "Enable Example", "enabled",
-                      pk::SettingType::BOOL, &s_enabled, "1");
-    ctx.exposeSetting("Hardware Pins", "Example Output GPIO (255=Off)", "pin",
-                      pk::SettingType::U8, &s_outPin, "2", 0, 255, "1");
-    kernel.log("INFO", plugin.name) << "Registered " << plugin.version;
+    ctx.requireLocalTier(pk::KernelTier::PICO);
+    ctx.requireReachableTier(pk::KernelTier::PICO);
+
+    ctx.exposeSetting("Example Sensor", "Analog GPIO Pin", "gpio",
+                      pk::SettingType::U8, &s_pin, String(kDefaultSensorPin), 0.0f, 48.0f, true);
+    ctx.exposeSetting("Example Sensor", "Poll Interval (ms)", "pollMs",
+                      pk::SettingType::U16, &s_pollMs, String(kDefaultPollMs), 50.0f, 60000.0f);
+    ctx.exposeSetting("Example Sensor", "High Threshold", "threshold",
+                      pk::SettingType::U16, &s_threshold, String(kDefaultThreshold), 0.0f, 4095.0f, true);
+
+    ctx.exposeTelemetry("Example Sensor", "raw", "Raw Reading", getTelemetryRaw, warnTelemetryRaw);
+    s_evtHigh = ctx.registerEventEmitter("SENSOR_HIGH");
+    ctx.exposeFunction("readNow", hookReadNow);
     return ESP_OK;
 }
 
 /**
- * @brief Phase 2 (`onBegin`): claims GPIO pins, initializes hardware, and starts tasks.
- * @param ctx Plugin capability context.
- * @return `ESP_OK` if started or disabled, `ESP_ERR_INVALID_STATE` on pin conflict.
+ * @brief Phase 2 (re-entrant): claims the GPIO pin and starts the sampling timer.
+ * @param ctx Plugin capability handle.
+ * @return `ESP_OK` on start, or `ESP_FAIL` if claiming or timer creation fails.
  */
 esp_err_t onBegin(pk::PluginContext& ctx) {
-    if (!s_enabled || s_outPin == kPinDisabled) {
-        return ESP_OK;
-    }
-    const int16_t gpio = static_cast<int16_t>(s_outPin);
-    if (!ctx.claimPin(gpio, "Example Output")) {
-        return ESP_ERR_INVALID_STATE; // Stays registered & auto-retries when pin setting changes
-    }
-    pinMode(gpio, OUTPUT);
-    digitalWrite(gpio, LOW);
+    s_manifest = ctx.manifest();
+    const char* tag = (s_manifest && s_manifest->name) ? s_manifest->name : kDefaultPluginName;
 
-    kernel.log("INFO", plugin.name) << "Started " << plugin.version << " on " << kernel.name;
+    if (!ctx.claimPin(static_cast<int16_t>(s_pin), "Example Analog Sensor")) {
+        kernel.log("ERROR", tag, "Failed to claim GPIO %u", static_cast<unsigned>(s_pin));
+        return ESP_FAIL;
+    }
+    pinMode(s_pin, INPUT);
+    s_timer = ctx.everyMs(s_pollMs, onPollTimer);
+    if (!s_timer) {
+        ctx.releaseAllPins();
+        return ESP_FAIL;
+    }
+    kernel.log("INFO", tag, "Sampling GPIO %u every %u ms",
+               static_cast<unsigned>(s_pin), static_cast<unsigned>(s_pollMs));
     return ESP_OK;
 }
 
 /**
- * @brief Phase 3 (`onEnd`): drives hardware outputs safe and releases claimed pins.
- * @param ctx Plugin capability context.
- * @return `ESP_OK` on clean shutdown.
+ * @brief Phase 3 (re-entrant): cancels the timer, releases pins, and clears handles.
+ * @param ctx Plugin capability handle.
+ * @return `ESP_OK`.
  */
 esp_err_t onEnd(pk::PluginContext& ctx) {
-    if (s_outPin != kPinDisabled) {
-        digitalWrite(s_outPin, LOW);
-    }
+    ctx.cancelTimer(s_timer);
     ctx.releaseAllPins();
-    kernel.log("INFO", plugin.name) << "Stopped";
+    s_manifest = nullptr;
     return ESP_OK;
 }
 
 } // namespace
 
-DEFINE_PLUGIN(kPluginName, kVerMain, kVerMinor, kVerStep, onRegister, onBegin, onEnd);
+DEFINE_PLUGIN(kDefaultPluginName, 3, 0, 0, onRegister, onBegin, onEnd);
 ```

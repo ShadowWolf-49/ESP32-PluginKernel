@@ -1,112 +1,92 @@
-# Hardware & ESP32 Board Recommendations by Kernel Variant
+# Hardware & ESP32 Board Selection Guide
 
-The **`ESP32-PluginKernel`** family follows a strict superset escalation ladder (**`Pico ⊂ Nano ⊂ Edge ⊂ Lite ⊂ Main`**) sharing the exact same `#include "plugin_kernel.hpp"` plugin contract. Each tier handles its own local subset of features and offloads higher-level capabilities (pin arbitration, settings, NVS storage, Web UI) up the link to any larger upstream kernel.
+`ESP32-PluginKernel` compiles across modern ESP32 silicon families without `#ifdef` board hacks. CPU core clamping and GPIO validation adapt to the target chip, while UART port selection stays in plugin config (or an optional board helper) rather than inside core.
 
 ---
 
-## Quick Selection Matrix
+## 1. Which Board Should I Use for Each Kernel Tier?
 
-| Superset Tier | Kernel Variant | Static SRAM | Local Capabilities + Offloaded Responsibilities | Top Recommended ESP32 Chips |
+Tiers are contiguous (`pico -> nano -> edge -> lite -> hub`): skipping a lower tier below a higher tier fails at compile time (`static_assert`).
+
+| Kernel Tier | Required Files | Best-Match ESP32 Board(s) | Runner-Up / Compatible Boards | Why This Pairing Works |
 | :--- | :--- | :--- | :--- | :--- |
-| **Tier 1 (Base)** | **`ESP32-PluginKernelPico` (Pico)** | ~60 bytes | Intrusive Flash list, FNV-1a events (1-slot sync), 4 hooks, 1 log sink, `H\|P\|W\|A\|R\|D\|C\|`; offloads multi-sub, pins, settings & UI | **ESP32-C2 (ESP8684)**, **ESP32-C3 (SuperMini)**, **ESP32-H2** |
-| **Tier 2** | **`ESP32-PluginKernalNano` (Nano)** | < 350 bytes | Everything in `Pico` + **4 sync event subscribers**, **8 hooks**, **2 log sinks**, `E\|`/`F\|` emitters; offloads pins, settings & UI | **ESP32-C3 (SuperMini)**, **ESP32-C2 (ESP8684)**, **ESP32-S2 (Mini)** |
-| **Tier 3** | **`ESP32-PluginKernelEdge` (Edge)** | ~2.5–3 KB | Everything in `Nano` + **20-pin arbitration**, **bus mutexes**, **auto-retry**, **5-tier boot sort**, `CAP_*` manifest; offloads async queue & NVS | **ESP32-C6**, **ESP32-C3**, **ESP32-S2** |
-| **Tier 4** | **`ESP32-PluginKernelLite` (Lite)** | ~4–5 KB | Everything in `Edge` + **24-slot async FreeRTOS event queue (`lite_evt_task`)** + **12-line early-boot log cache**; offloads NVS & Web UI | **ESP32-WROOM-32E**, **ESP32-S3 (N8 / No-PSRAM)**, **ESP32-C6** |
-| **Tier 5 (Full)** | **`ESP32-PluginKernel` (Main)** | ~8–10 KB | Everything in `Lite` + **48-slot queue**, **full UI metadata**, **NVS hooks**, **remote satellite hosting**, **task stack diagnostics** | **ESP32-S3 (N16R8)**, **ESP32-WROVER-E**, **ESP32-WROOM-32E** |
+| **Tier 1: `Pico`** *(Base)* | `plugin_kernel.hpp`<br>`plugin_kernel_pico.cpp` | **ESP32-C3 SuperMini**<br>**ESP32-H2 DevKit** | ESP32-C2, ESP32-S2 Mini, Classic ESP32 | Lean static footprint (~1.1 KB estimated kernel RAM); runs standalone or peer-to-peer (`Pico <-> Pico`) with FNV-1a events and `6` static boot log lines. |
+| **Tier 2: `Nano`** | + `plugin_kernel_nano.cpp` | **ESP32-C3 SuperMini**<br>**ESP32-C6 DevKitC-1** | ESP32-H2, ESP32-S2, Classic ESP32 | Adds `remoteOnly` `EventId` flags (`8`), lazy shared-bus GPIO mutexes (`4`), and tracked pin ISRs (`4`) while keeping `kMaxPins == 0`. |
+| **Tier 3: `Edge`** | + `plugin_kernel_edge.cpp` | **ESP32-C6 DevKitC-1**<br>**ESP32-S2 Mini / Saola** | ESP32-C3, ESP32-WROOM-32E, ESP32-S3 | Zero kernel FreeRTOS tasks (`0`, synchronous events) with `20`-pin arbitration, `24` named events, `24` local settings, `16` telemetry items, and `CAP_*`. |
+| **Tier 4: `Lite`** | + `plugin_kernel_lite.cpp` | **ESP32-WROOM-32E**<br>**ESP32-S3 (No PSRAM / N8)** | ESP32-C6, ESP32-S2, ESP32-WROVER-E | Runs `pk_lite_evt` (`24`-slot queue + `IRAM_ATTR` `postEventFromISR`) on Core `1` and opportunistic `storage.load` (once) / `storage.save` hooks without needing `Hub`. |
+| **Tier 5: `Hub`** | + `plugin_kernel_hub.cpp` | **ESP32-S3 (`N8R2` or `N16R8`)**<br>**ESP32-WROVER-E** | ESP32-WROOM-32E *(smaller fleets)* | Dual cores + PSRAM handle UI/network plugins alongside `16` remote `ChildId` leases, `48` remote settings, `48` remote telemetry items, and `12` task stack watermarks. |
+
+> **Shortcut:**
+> * **One board that runs all 5 tiers:** **ESP32-S3 DevKit (`N8R2` or `N16R8`)**.
+> * **Low-cost leaf or field nodes:** **ESP32-C3 SuperMini** (`Pico` / `Nano`) or **ESP32-C6 DevKitC-1** (`Edge` / `Lite`).
+> * **Need more fleet capacity than one `Hub`?** Add a second `Hub` and partition children by `ChildId` (`isLocalHubOwner(...)`) instead of pooling local tables.
 
 ---
 
-## 1. `ESP32-PluginKernelPico` (Tier 1 — Base Subset)
-**Role:** Extreme-minimal (~60 bytes static SRAM) single-purpose hardware driver or sensor node (e.g., MPU6050 IMU or single CAN transceiver) where pins are fixed in firmware and events stream straight upstream via `uart_lite`.  
-**What It Handles vs. Offloads:** Handles intrusive Flash linked-list registration (`0 B/plugin`), FNV-1a 16-bit event hashing (`postEvent` / `postEventFromISR`), 1-slot sync anti-echo dispatch, 4 hooks, 1 log sink, and compact opcodes (`H|P|W|A|R|D|C|`). Offloads multi-slot subscribers, pin-collision arbitration, runtime settings, NVS storage, and Web UI to higher kernels.
+## 2. ESP32 Chip Family Comparison (Hardware Specs)
 
-### Recommended Boards
-1. **ESP32-C2 (ESP8684-WROOM / Mini) — *Best Ultra-Constrained SRAM Target***
-   * **Specs:** Single-Core RISC-V @ 120 MHz, 272 KB SRAM, 14 GPIOs, minimal BOM cost.
-   * **Why It Fits:** Pico's ~60-byte static footprint and intrusive Flash linked list consume virtually zero SRAM and zero boot-sorting cycles on the smallest ESP32 SoC.
-2. **ESP32-C3 SuperMini — *Best Dedicated Single-Sensor / Relay Micro-Node***
-   * **Specs:** Single-Core RISC-V @ 160 MHz, 400 KB SRAM, stamp-sized PCB with USB-C.
-   * **Why It Fits:** Ideal when dedicating an entire micro-board to one self-contained driver plugin (e.g., an MPU6050, CAN node, or `uart_lite` bridge) with instant deterministic startup.
-3. **ESP32-H2 (Mini / DevKitM) — *Best Low-Power IEEE 802.15.4 / BLE Edge Actuator***
-   * **Specs:** Single-Core 32-bit RISC-V @ 96 MHz, 320 KB SRAM, BLE 5.3 + Thread / Zigbee (no Wi-Fi radio, ultra-low active power).
-   * **Why It Fits:** Lower 96 MHz clock and 320 KB SRAM reward zero-overhead, zero-task execution while forwarding events upstream.
+| ESP32 Chip Family | CPU Cores & Architecture | Typical SRAM / PSRAM | Wireless Radios | Recommended Kernel Tier(s) | Hardware Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **ESP32-S3** *(DevKitC-1, N8R2 / N16R8)* | Dual-Core Xtensa LX7 (240 MHz) | 512 KB SRAM + 2–8 MB PSRAM | Wi-Fi 4 + BLE 5 | **`Hub` (Tier 5)** or **`Lite` (Tier 4)** | Native USB + 3 UARTs + PSRAM headroom for UI plugins and multiple transports. |
+| **ESP32-WROVER-E** *(Classic ESP32 + PSRAM)* | Dual-Core Xtensa LX6 (240 MHz) | 520 KB SRAM + 4–8 MB PSRAM | Wi-Fi 4 + Classic BT / BLE | **`Hub` (Tier 5)** or **`Lite` (Tier 4)** | `GPIO 16–17` are used by PSRAM; `GPIO 34–39` are input-only. |
+| **ESP32-WROOM-32E** *(Classic ESP32)* | Dual-Core Xtensa LX6 (240 MHz) | 520 KB SRAM (No PSRAM) | Wi-Fi 4 + Classic BT / BLE | **`Lite` (Tier 4)** or **`Hub` (Tier 5)** | Good fit for `Lite` standalone nodes (with NVS hooks) and modest `Hub` setups. |
+| **ESP32-C6** *(DevKitC-1)* | Single-Core RISC-V (160 MHz) | 512 KB SRAM | Wi-Fi 6 + BLE 5 + Thread/Zigbee | **`Edge` (Tier 3)** or **`Lite` (Tier 4)** | Generous SRAM for multi-sensor `Edge` nodes. |
+| **ESP32-C3** *(SuperMini / DevKitM-1)* | Single-Core RISC-V (160 MHz) | 400 KB SRAM | Wi-Fi 4 + BLE 5 | **`Pico` (Tier 1)**, **`Nano` (Tier 2)**, or **`Edge` (Tier 3)** | Low-cost leaf or field node; ESP-NOW works well for small peer sets. |
+| **ESP32-S2** *(S2 Mini / Saola)* | Single-Core Xtensa LX7 (240 MHz) | 320 KB SRAM (+ optional PSRAM) | Wi-Fi 4 (No Bluetooth) | **`Edge` (Tier 3)** or **`Lite` (Tier 4)** | Plenty of GPIOs + native USB for bench or wired nodes. |
+| **ESP32-H2 / ESP32-C2** | Single-Core RISC-V (96–120 MHz) | 272–320 KB SRAM | BLE 5 / 802.15.4 (H2) or Wi-Fi/BLE (C2) | **`Pico` (Tier 1)** or **`Nano` (Tier 2)** | Best kept on `Pico` / `Nano` with tight plugin and listener counts. |
 
 ---
 
-## 2. `ESP32-PluginKernalNano` (Tier 2 — `Pico` + Multi-Subscriber Events & `E|`/`F|` Proxy)
-**Role:** Thin hardware proxy & multi-subscriber edge node (< 350 bytes static SRAM).  
-**What It Handles vs. Offloads:** Does **everything `Pico` does**, plus **4 synchronous event subscriber slots** (allowing local plugins to subscribe *while* `uart_lite` forwards upstream simultaneously), **8 function hooks**, **2 log sinks**, and **numeric `E|` / `F|` event/fault reporting**. Offloads GPIO pin-collision tables, shared-bus mutexes, runtime settings, NVS storage, and Web UI to `Edge`, `Lite`, or `Main`.
+## 3. How the Kernel Adapts to Your Hardware
 
-### Recommended Boards
-1. **ESP32-C3 SuperMini — *Best Ultra-Compact Multi-Sub / UART I/O Node***
-   * **Specs:** Single-Core RISC-V @ 160 MHz, 400 KB SRAM, 11–13 accessible castellated GPIOs, stamp-sized PCB (~22 × 18 mm).
-   * **Why It Fits:** Tiny physical size and low cost make it ideal to embed inside switches or enclosures as a smart UART I/O expander or local event-filtering bridge.
-2. **ESP32-C2 (ESP8684) — *Lowest-Cost / Lowest-RAM Target***
-   * **Specs:** Single-Core RISC-V @ 120 MHz, 272 KB SRAM, 2–4 MB Flash, Wi-Fi 4 + BLE 5.
-   * **Why It Fits:** Fits comfortably inside 272 KB SRAM while supporting both local event reactions and upstream `uart_lite` / opcode forwarding.
-3. **ESP32-S2 Mini (Lolin S2 Mini) — *High-Pin-Count Remote Proxy***
-   * **Specs:** Single-Core Xtensa LX7 @ 240 MHz, 320 KB SRAM, 27 accessible GPIOs + 2 × 8-bit DACs + 18 ADC channels.
-   * **Why It Fits:** Turns a single UART port on an upstream `Edge`, `Lite`, or `Main` board into 27 remote digital/PWM/ADC/DAC channels via `P|W|A|R|D|C|` opcodes.
+1. **Single-Core vs. Dual-Core Safety (`kernel.resolveCore(preferredCore)`):**
+   * On dual-core chips (`ESP32`, `ESP32-S3`), `resolveCore(1)` pins real-time tasks (including `pk_lite_evt`) to Core `1`, leaving Core `0` for networking and logging.
+   * On single-core chips (`ESP32-C3`, `ESP32-C6`, `ESP32-C2`, `ESP32-H2`, `ESP32-S2`), `resolveCore(1)` clamps to Core `0` so `xTaskCreatePinnedToCore` never faults.
+2. **Silicon-Aware Pin Validation (`kernel.isValidGpio(pin, needsOutput)`):**
+   * Uses `GPIO_IS_VALID_GPIO` and `GPIO_IS_VALID_OUTPUT_GPIO` before `claimPin(...)`, bus mutexes, tracked ISRs, or `plugin_remote_gpio.cpp` opcodes (`P|`, `W|`, `A|`, `R|`, `D|`) touch hardware.
+   * On classic ESP32, `GPIO 34–39` pass `isValidGpio(pin, false)` and fail `isValidGpio(pin, true)`.
+3. **Serial Ports Stay Out of Core:**
+   * `resolveSerial(...)` is not part of `plugin_kernel.hpp`. Pick the port in your transport plugin (for example `kUartPort`, `kUartRxPin`, and `kUartTxPin` in `plugin_uart.cpp`) or keep a separate board-helper header.
 
 ---
 
-## 3. `ESP32-PluginKernelEdge` (Tier 3 — `Nano` + Pin Arbitration, Auto-Retry & `CAP_*` Discovery)
-**Role:** Zero-kernel-task sensor/actuator satellite (~2.5–3 KB static SRAM) capable of hosting multiple co-located plugins safely on the same board.  
-**What It Handles vs. Offloads:** Does **everything `Nano` does**, plus **20-pin GPIO arbitration**, **shared-bus mutexes (`lockPin`/`unlockPin`)**, **self-healing pin-conflict auto-retry**, **automatic 5-tier boot sorting (`10 → 50`)**, **runtime settings (`varPtr` + Flash UI pointers)**, and **full `CAP_*` manifest streaming**. Offloads asynchronous FreeRTOS event queuing, NVS persistence, and Web UI hosting to `Lite` or `Main`.
+## 4. Beginner GPIO Wiring Rules (Avoid Boot Loops & Glitches)
 
-### Recommended Boards
-1. **ESP32-C6 (DevKitC / Mini) — *Best Multi-Protocol Zero-Task Edge Node***
-   * **Specs:** Single-Core RISC-V @ 160 MHz, 512 KB SRAM, 22–30 GPIOs, Wi-Fi 6 / Thread / Zigbee.
-   * **Why It Fits:** Synchronous event dispatch avoids FreeRTOS context-switching overhead on single-core RISC-V while preserving full pin-collision safety and `CAP_*` telemetry streaming.
-2. **ESP32-C3 (DevKitM / Mini) — *Best Compact Single-Core Edge Satellite***
-   * **Specs:** Single-Core 32-bit RISC-V @ 160 MHz, 400 KB SRAM, 22 GPIOs, Wi-Fi 4 + BLE 5.
-   * **Why It Fits:** Edge's ~2.5–3 KB static footprint and zero kernel tasks leave maximum heap for sensor drivers on 400 KB SRAM while allowing a remote `Main` Web UI to resolve pin conflicts without rebooting.
-3. **ESP32-S2 (Solo / Mini) — *Best USB-Native Sensor/Actuator Edge Node***
-   * **Specs:** Single-Core Xtensa LX7 @ 240 MHz, 320 KB SRAM, 43 GPIOs, native USB-OTG, DAC, and touch channels.
-   * **Why It Fits:** Skipping the background kernel event task saves critical stack RAM on 320 KB SRAM while exposing up to 43 GPIOs with full pin-conflict arbitration.
----
+### Rule 1: Never Wire Anything to Internal SPI Flash Pins
+* **Classic ESP32 (`WROOM-32E` / `WROVER-E`):** Never use **`GPIO 6, 7, 8, 9, 10, 11`**—they connect to internal flash.
+* **ESP32-S3 (Octal PSRAM `R8` boards):** Avoid **`GPIO 35, 36, 37`** on 8 MB Octal PSRAM boards (`N16R8`). Quad PSRAM (`N8R2`) leaves them free.
 
-## 4. `ESP32-PluginKernelLite` (Tier 4 — `Edge` + Async FreeRTOS Queue & Early-Boot Log Cache)
-**Role:** Autonomous satellite or secondary controller (~4–5 KB static SRAM) running its own local state machines, timers, and background FreeRTOS event queue independently.  
-**What It Handles vs. Offloads:** Does **everything `Edge` does**, plus a **dedicated FreeRTOS event dispatcher task (`lite_evt_task` + 24-slot async queue + ISR queue posting)** and a **12-line early-boot log cache** so startup messages are never lost before serial/network sinks attach. Offloads NVS persistence (`storage.load`/`save`), remote satellite hosting, and Web UI to `Main`.
+### Rule 2: Watch Out for Boot Strapping Pins
+* **Classic ESP32:** `GPIO 0` (`BOOT`), `GPIO 2`, `GPIO 12` (pulling HIGH selects the wrong flash voltage), `GPIO 15`.
+* **ESP32-S3:** `GPIO 0`, `GPIO 3`, `GPIO 45`, `GPIO 46`.
+* **ESP32-C3 / C6:** `GPIO 2`, `GPIO 8`, `GPIO 9` (`BOOT`).
 
-### Recommended Boards
-1. **ESP32-WROOM-32E — *Best Dual-Core Autonomous Satellite***
-   * **Specs:** Dual-Core Xtensa LX6 @ 240 MHz, 520 KB SRAM, 26 usable GPIOs, 3 hardware UARTs.
-   * **Why It Fits:** Dedicated `Core 1` runs `lite_evt_task` and high-speed sensor/PWM loops while `Core 0` handles `uart_bridge` or wireless transport without jitter.
-2. **ESP32-S3 (WROOM-1 / N8 — No PSRAM) — *High-GPIO Satellite / Hub Relay***
-   * **Specs:** Dual-Core Xtensa LX7 @ 240 MHz, 512 KB SRAM, up to 45 usable GPIOs, 3 UARTs, 2 I2C, 4 SPI.
-   * **Why It Fits:** Ideal when a satellite needs lots of GPIOs or multiple `uart_lite` relay ports (`uart_lite`, `uart_lite_2`, `uart_lite_3`) without paying for PSRAM required only by a heavy Web UI.
-3. **ESP32-C6 — *Modern Wi-Fi 6 / Thread / Zigbee Autonomous Node***
-   * **Specs:** Single-Core 32-bit RISC-V @ 160 MHz (+ 20 MHz LP core), 512 KB SRAM, Wi-Fi 6, BLE 5, IEEE 802.15.4.
-   * **Why It Fits:** Generous 512 KB SRAM easily hosts Lite's async event queue and multiple Tier 1 plugins, while `kernel.resolveCore(1)` automatically pins `lite_evt_task` to Core `0`.
+> **Relays & MOSFETs:** Keep relay inputs off strapping pins so external pull resistors do not alter boot mode.
+
+### Rule 3: Remember Input-Only Pins on Classic ESP32
+* **`GPIO 34, 35, 36, 39`** have no output drivers and no internal pull-up or pull-down resistors. Use external `10 kΩ` resistors for switches.
+
+### Rule 4: Respect 3.3V Logic Levels
+* ESP32 GPIOs are **3.3V only** and not 5V tolerant. Level-shift 5V UARTs and sensors.
 
 ---
 
-## 5. `ESP32-PluginKernel` (Tier 5 — Full Primary Controller & Hub)
-**Role:** Standalone smart device or master hub (~8–10 KB static SRAM) hosting Web/HTTP/WebSocket interfaces, TLS encryption, NVS settings persistence, background log workers, and multi-satellite `CAP_*` discovery.  
-**What It Handles Locally:** Does **everything `Lite` does**, plus a **48-slot async event queue**, **full UI setting descriptors** (steps, dropdown options, filter tags), **NVS storage hooks (`storage.load`/`save`)**, **dynamic remote satellite setting/telemetry hosting (`registerRemoteSetting`/`Telemetry`)**, **runtime plugin toggle (`setPluginEnabled`)**, and **FreeRTOS task stack watermark diagnostics**.
+## 5. Recommended Safe GPIO Cheat Sheet by Board
 
-### Recommended Boards
-1. **ESP32-S3 (N16R8 — 16 MB Flash / 8 MB Octal PSRAM) — *Best Overall Primary Host***
-   * **Specs:** Dual-Core Xtensa LX7 @ 240 MHz, 512 KB internal SRAM, 8 MB Octal PSRAM, 16 MB Flash, up to 45 usable GPIOs, native USB-OTG/JTAG.
-   * **Why It Fits:** Massive PSRAM and Flash headroom easily absorb large Web UI assets, TLS sessions, multi-node `CAP_SET` / `CAP_TEL` registries, and ring-buffer log dumps without starving Core 1 real-time drivers.
-2. **ESP32-WROVER-E (4–16 MB Flash / 8 MB PSRAM) — *Best Classic ESP32 with PSRAM***
-   * **Specs:** Dual-Core Xtensa LX6 @ 240 MHz (ECO V3), 520 KB SRAM, 8 MB PSRAM, Wi-Fi 4 + Classic Bluetooth & BLE 4.2.
-   * **Why It Fits:** Adds PSRAM to the mature classic ESP32 ecosystem, making it ideal when you need Classic Bluetooth/SPP alongside WebSockets and large log buffers.
-3. **ESP32-WROOM-32E (4–16 MB Flash, No PSRAM) — *Cost-Effective Dual-Core Primary***
-   * **Specs:** Dual-Core Xtensa LX6 @ 240 MHz (ECO V3), 520 KB SRAM, 26 usable GPIOs.
-   * **Why It Fits:** Provides true dual-core separation (`Core 0` network, `Core 1` real-time events) at low cost when your Web UI and log buffers fit comfortably within internal SRAM.
+| Board Family | Safe General I/O & PWM Pins | Safe Analog (ADC1) Pins *(Works with Wi-Fi)* | Default I2C (`SDA` / `SCL`) | Recommended Inter-Node UART (`RX` / `TX`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **ESP32 (`WROOM-32E`)** | `4, 13, 14, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27, 32, 33` | `32, 33, 34, 35, 36, 39` *(ADC2 unavailable with Wi-Fi)* | `GPIO 21` (SDA)<br>`GPIO 22` (SCL) | `GPIO 16` (RX)<br>`GPIO 17` (TX) |
+| **ESP32 (`WROVER-E`)** | `4, 13, 14, 18, 19, 21, 22, 23, 25, 26, 27, 32, 33` *(Avoid `16, 17`)* | `32, 33, 34, 35, 36, 39` | `GPIO 21` (SDA)<br>`GPIO 22` (SCL) | `GPIO 25` (RX)<br>`GPIO 26` (TX) |
+| **ESP32-S3 (`N8R2` / `N16R8`)** | `1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 38, 39, 40, 41, 42` | `1, 2, 3, 4, 5, 6, 7, 8, 9, 10` | `GPIO 8` (SDA)<br>`GPIO 9` (SCL) | `GPIO 18` (RX)<br>`GPIO 17` (TX) |
+| **ESP32-C3 (`SuperMini` / `DevKit`)** | `0, 1, 3, 4, 5, 6, 7, 10, 20, 21` *(Avoid `8, 9`)* | `0, 1, 2, 3, 4` | `GPIO 4` (SDA)<br>`GPIO 5` (SCL) | `GPIO 20` (RX)<br>`GPIO 21` (TX) |
+| **ESP32-C6 (`DevKitC-1`)** | `0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 18, 19, 20, 21, 22, 23` | `0, 1, 2, 3, 4, 5, 6` | `GPIO 6` (SDA)<br>`GPIO 7` (SCL) | `GPIO 4` (RX)<br>`GPIO 5` (TX) |
 
 ---
 
-## Hardware Design & Wiring Notes
+## 6. Multi-Node Link Wiring Checklist
 
-* **Strapping Pins to Avoid for Active Outputs/Pulls:**
-  * **Classic ESP32 (`WROOM-32E` / `WROVER-E`):** Avoid external pull-ups on **`GPIO 12`** (sets flash voltage; pulling HIGH prevents boot) and keep **`GPIO 0, 2, 5, 15`** clear of hard external loads at reset.
-  * **ESP32-S3:** Avoid external pulls on **`GPIO 0, 3, 45, 46`** during boot.
-  * **ESP32-C3 / C6:** Avoid external pulls on **`GPIO 2, 8, 9`** (`GPIO 9` enters ROM bootloader if pulled LOW at reset).
-* **Input-Only Pins (Classic ESP32 Only):** **`GPIO 34, 35, 36, 39`** on `ESP32-WROOM-32E` / `WROVER-E` have **no internal pull-up/pull-down resistors** and cannot be used as `OUTPUT` or UART `TX`.
-* **Internal Flash / PSRAM Pins (Never Claim):**
-  * **Classic ESP32:** **`GPIO 6–11`** (and **`GPIO 16–17`** on `WROVER` boards with Quad PSRAM—use **`GPIO 18/19`** or **`GPIO 25/26`** for UART on `WROVER-E`).
-  * **ESP32-S3 (N16R8 Octal PSRAM):** **`GPIO 26–37`** are reserved for internal Flash and Octal PSRAM.
+1. **Cross `TX` and `RX`:** Connect Board A `TX` -> Board B `RX`, and Board A `RX` -> Board B `TX`.
+2. **Share `GND`:** Always tie grounds together between wired boards.
+3. **Keep `UART0` (`Serial`) for USB:** Set `kUartPort`, `kUartRxPin`, and `kUartTxPin` in `plugin_uart.cpp` to `Serial1` (or `Serial2` on 3-UART chips).
+4. **Match link roles to topology:** Set `kUartIsUpstreamLink = true` only toward a higher tier; leave it `false` between equal `Pico` peers. For a star of multiple `Pico` nodes on one transport, use **ESP-NOW** or polled **RS-485** instead of point-to-point UART.
+5. **Power stability:** Feed multi-board benches from a regulated **5V (>= 2A)** supply into each board's `5V`/`VIN` pin instead of chaining `3.3V` regulators.

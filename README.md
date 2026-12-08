@@ -1,41 +1,50 @@
 # ESP32-PluginKernel
 
-A deterministic, domain-blind **2-Tier Plugin Kernel Family** built for the **Arduino IDE** and **ESP32** microcontrollers. Designed to separate real-time hardware I/O, sensor sampling, and event routing from networking, web portals, storage, and background logging across the ESP32's cores—while allowing plugins to be added, omitted, duplicated, or moved across **5 strict superset kernel tiers** (`Pico ⊂ Nano ⊂ Edge ⊂ Lite ⊂ Main`) with **zero edits to the core kernel**.
+A deterministic, domain-blind **2-Tier Plugin Kernel Family** built for the **Arduino IDE** and **ESP32** microcontrollers. It separates real-time hardware I/O, sensor sampling, and event routing from networking, web portals, storage, and background logging—while scaling across **5 contiguous kernel tiers** (`Pico`, `Nano`, `Edge`, `Lite`, and `Hub`) by adding or removing overlay `.cpp` files in your sketch folder.
 
 ---
 
 ## Overview
 
-Embedded projects often suffer from tight coupling when hardware drivers, state machines, NVS settings, logging, and web interfaces share global headers or block the same CPU core. `ESP32-PluginKernel` solves this with a strict **2-Tier Architecture** and a **Progressive Superset Escalation Ladder**:
+Embedded projects get tangled fast when hardware drivers, state machines, NVS settings, logging, and web interfaces share global headers or block the same CPU core. `ESP32-PluginKernel` splits the build into two layers:
 
-* **Tier 0 (`kernels/ESP32_PluginKernel*`):** A domain-blind core holding zero hardcoded GPIO pins, domain names, or application logic. Every tier is a strict functional superset of the tier below it (`Pico ⊂ Nano ⊂ Edge ⊂ Lite ⊂ Main`): each node handles its own local subset of responsibilities and automatically forwards higher-level capabilities (pin arbitration, settings, NVS storage, Web UI) up the link to any larger upstream kernel.
-* **Tier 1 (`plugins/`):** Self-contained `.cpp` modules that include `"plugin_kernel.hpp"` and register via `DEFINE_PLUGIN(...)` with zero cross-includes and zero `#ifdef` architecture branches. Any plugin can be dropped into any of the 5 kernel project folders without modifying the Tier 0 kernel.
+* **Tier 0 (`plugin_kernel` — Base + Contiguous Overlays):** A domain-blind core with no hardcoded pins or application logic. Start with `plugin_kernel.hpp` + `plugin_kernel_pico.cpp`, then add `_nano.cpp`, `_edge.cpp`, `_lite.cpp`, and `_hub.cpp` in order. Missing a lower tier below a higher tier fails at compile time (`static_assert`), and higher tiers patch `KernelOps` / `ContextOps` through `replaceOp(...)` without removing a function unless they supply a typed replacement.
+* **Tier 1 (Droppable Plugins):** Self-contained `.cpp` modules that include `"plugin_kernel.hpp"` and register via `DEFINE_PLUGIN(...)` with no cross-includes and no `#ifdef` tier branches. Every plugin compiles cleanly on every tier: it runs, keeps compiled C++ defaults, or parks/boot-skips honestly.
 
 ---
 
 ## Key Features
 
-* **Strict Superset Escalation Ladder (`Pico ⊂ Nano ⊂ Edge ⊂ Lite ⊂ Main`):**
-  * **`Pico` (~60 B SRAM):** Base subset—intrusive Flash linked list (`0 B/plugin`), FNV-1a 16-bit event hashing, 1-slot sync anti-echo dispatch (`postEvent` / `postEventFromISR` / `uart_pico`), 4 hooks, 1 log sink, and compact opcodes (`H|P|W|A|R|D|C|`). Offloads multi-slot events, pin arbitration, settings, storage, and UI upstream.
-  * **`Nano` (< 350 B SRAM):** Everything `Pico` does, **plus** 4 synchronous event subscriber slots (local subscribers + `uart_nano` forwarding simultaneously), 8 hooks, 2 log sinks, and numeric `E|` / `F|` event/fault emitters. Offloads pin arbitration, boot sorting, settings, storage, and UI upstream.
-  * **`Edge` (~2.5–3 KB SRAM):** Everything `Nano` does, **plus** 20-pin GPIO arbitration, shared-bus mutexes, self-healing pin-conflict auto-retry, automatic 5-tier boot sorting (`10 → 50`), runtime settings (`varPtr` + Flash UI pointers), and full `CAP_*` manifest streaming via `uart_edge`. Offloads async event queuing, NVS storage, and Web UI upstream.
-  * **`Lite` (~4–5 KB SRAM):** Everything `Edge` does, **plus** a dedicated FreeRTOS event dispatcher task (`lite_evt_task` + 24-slot async queue), a 12-line early-boot log cache, and multi-hop satellite relay support via `uart_lite`. Offloads NVS persistence and Web UI hosting to `Main`.
-  * **`Main` (~8–10 KB SRAM):** Complete primary controller—48-slot async event queue, full UI setting descriptors, NVS persistence integration (`storage.load`/`save`), dynamic remote satellite hosting (`CAP_SET` / `CAP_TEL` via `uart_hub`), runtime plugin toggle (`setPluginEnabled`), and FreeRTOS task stack watermark diagnostics.
+* **Contiguous 5-Tier Overlay Ladder (`pico -> nano -> edge -> lite -> hub`):**
+  * Leaving out `nano` when `edge`+ is present—or leaving out `edge` for `lite`+ or `lite` for `hub`—fails at compile time instead of running half-wired.
+  * Each tier `.cpp` follows **3 learner sections**:
+    1. **Section 1: User-Configurable Settings** — Editable `constexpr` defaults (`k*CoreName`, `k*DefaultName`, version numbers, and tier knobs).
+    2. **Section 2: Overrides of Earlier Tier Functions** — Explicit `replaceOp(...)` patches (plus `prevOut` chaining where tiers layer behavior).
+    3. **Section 3: New Capabilities Added in This Tier** — Features introduced at that tier.
+* **Additive Core Extensions & `ALLOW` / `DENY` Policies:**
+  * Non-tier extensions use `DEFINE_CORE_EXTENSION(...)` with `requiresExt` and attach via lifecycle/event/capability hooks without mutating `KernelOps`.
+  * `addEventPolicy(...)` and `addSettingPolicy(...)` gate events and setting writes without replacing tier code.
+* **Portable Tier Gates & Honest Fallbacks:**
+  * Plugins default to `PICO` for both `requireLocalTier(...)` (on-chip) and `requireReachableTier(...)` (`effectiveTier() = max(localTier(), networkTier())`).
+  * Impossible `minLocalTier` plugins boot-skip with a `WARN` instead of burning a `kMaxPlugins` slot.
+  * Every event subscriber and hook tracks `ownerIdx` (`0xFF` = core/non-plugin) so stopped plugins stop receiving callbacks without unsubscribing.
+  * Shutdown stops dependants before providers; `kernel.reconcile()` drains deferred `tierDirty` and `capsDirty` outside ISRs and RX callbacks.
 * **Duplicate-Plugin Auto-Numbering:**
-  * Drop multiple copies of the same plugin `.cpp` file onto a single ESP32 (such as `uart_lite.cpp` and `uart_lite_2.cpp` for multi-UART hub relays) without editing `kPluginName`; the kernel automatically suffixes subsequent instances (`name_2`, `name_3`) before `onRegister` runs.
-* **Kernel-Level Anti-Echo Event Filtering (`sourceTag`):**
-  * Transport bridges tag injected remote events with a `sourceTag` so the kernel suppresses echo back to the originating link while still routing multi-hop events across daisy-chained nodes.
-* **Hardware GPIO Pin Arbitration & Self-Healing Conflict Recovery (`Edge`, `Lite`, `Main`):**
-  * Plugins claim exclusive pins (`sharedBus = false`) or multi-device bus pins (`sharedBus = true`, with automatic per-pin FreeRTOS mutexes via `ctx.lockPin()` / `ctx.unlockPin()`).
-  * If two plugins collide on a GPIO pin, the second plugin stays **registered-but-disabled** so settings can still be edited—and automatically re-enables itself the moment the conflict is resolved, with **zero reboot required**.
-* **Runtime Friendly Name (`kernel.name`) & Unified Stream Logging (`kernel.log`):**
-  * `kernel.name` exposes `"kernel.deviceName"` as a runtime-editable setting while `kernel.coreName` preserves the kernel variant identity.
-
+  * Drop multiple copies of a plugin (such as two UART links) into one sketch; subsequent instances auto-suffix (`name_2`, `name_3`) before `onRegister` runs.
+* **Anti-Echo Event Filtering (`sourceTag`) & `remoteOnly` Flags:**
+  * Bridges tag injected remote events with a per-link `sourceTag` to stop echo loops; `Nano`+ adds hashed `remoteOnly` `EventId` flags.
+* **Pin Arbitration & Hardware Safety (`Nano` + `Edge`):**
+  * `Nano` adds lazy shared-bus GPIO mutexes (`ScopedBusLock`) and tracked ISR teardown.
+  * `Edge` adds exclusive/shared pin claims (`purpose` labels) and chains `attachPinISR` onto `prevOut` so claims run first.
+* **Universal ESP32 Silicon Portability (Zero `#ifdef`):**
+  * Works across **ESP32, ESP32-S2, ESP32-S3, ESP32-C3, ESP32-C6, and ESP32-H2** with `resolveCore(...)` and `isValidGpio(...)` (board UART lookup lives in a separate helper header).
+* **Static Early-Boot Log Cache (`6 -> 8 -> 10 -> 12 -> 14` Lines):**
+  * Built into `Pico` so all 5 tiers buffer startup lines before the first `registerLogSink(...)` replays them.
 ---
 
 ## Architecture
 
-### 2-Tier Plugin Design & Superset Escalation
+### 2-Tier Plugin Design
 
 ```text
 +-----------------------------------------------------------------------------+
@@ -53,101 +62,120 @@ Embedded projects often suffer from tight coupling when hardware drivers, state 
                                       v
 +-----------------------------------------------------------------------------+
 
-|            TIER 0: STRICT SUPERSET LADDER (Pico ⊂ Nano ⊂ Edge ⊂ Lite ⊂ Main)|
-|   ESP32_PluginKernel*.ino   |   plugin_kernel.hpp   |   plugin_kernel*.cpp  |
+|              TIER 0: CONTIGUOUS DOMAIN-BLIND CORE KERNEL                    |
+|   ESP32_PluginKernel.ino  +  plugin_kernel.hpp  +  plugin_kernel_pico.cpp   |
+|   Contiguous Overlays: _nano.cpp  ->  _edge.cpp  ->  _lite.cpp  -> _hub.cpp |
 +-----------------------------------------------------------------------------+
 ```
 
-### Dual-Core FreeRTOS Allocation (`Main Kernel`)
+### Dual-Core FreeRTOS Allocation (`Lite` & `Hub` Kernels)
 
 | CPU Core | Assigned Tasks | Role |
 | :--- | :--- | :--- |
-| **Core 1 (`APP_CPU`)** | `pk_evt_task` (`plugin_kernel.cpp`) + Real-Time `DRIVER` / `FEATURE` tasks | Deterministic event dispatch, high-speed GPIO polling, PWM, and sensor sampling |
-| **Core 0 (`PRO_CPU`)** | `INTERFACE` & Async I/O tasks (Networking, Log Workers, Supervisors) | Network traffic, flash writes, and serial output without delaying Core 1 |
+| **Core 1 (`APP_CPU`)** | `pk_lite_evt` (`plugin_kernel_lite.cpp`) + Real-Time `DRIVER` / `FEATURE` tasks | Async event dispatch, fast GPIO polling, PWM, and sensor sampling |
+| **Core 0 (`PRO_CPU`)** | `INTERFACE` & Async I/O tasks (networking, log workers, transports) | Network traffic, flash writes, and serial output without stalling Core 1 |
 
-*(On single-core chips such as ESP32-C3, ESP32-C6, ESP32-C2, ESP32-H2, and ESP32-S2, `kernel.resolveCore()` automatically maps tasks to Core `0`.)*
+*(On single-core chips such as ESP32-C3, ESP32-C6, ESP32-C2, ESP32-H2, and ESP32-S2, `resolveCore(...)` maps tasks to Core `0`.)*
+
 ---
 
-## Choosing the Right Kernel Variant
+## Choosing the Right Kernel Tier
 
-For detailed ESP32 chip comparisons, board recommendations, and GPIO strapping/PSRAM wiring notes for each kernel tier, see **[HARDWARE.md](./HARDWARE.md)**. For the full list of droppable Tier 1 plugins, see **[plugins/README.md](./plugins/README.md)**.
+For ESP32 chip comparisons, board picks, and GPIO strapping/PSRAM notes, see **[HARDWARE.md](./HARDWARE.md)**.
 
-### 1. The Strict Superset Ladder (`Pico ⊂ Nano ⊂ Edge ⊂ Lite ⊂ Main`)
+### 1. When to Use Each Kernel Tier
 
-* **Use `ESP32-PluginKernelPico` (Pico — ~60 B SRAM) when:**
-  * You have a **single-purpose sensor or driver node** (e.g., an MPU6050 IMU or single CAN transceiver) where pins are fixed in firmware and events are forwarded directly upstream via **`uart_pico.cpp`**.
-  * **Handles locally:** Intrusive Flash linked list (`0 B/plugin`), FNV-1a 16-bit event hashing, 1-slot sync anti-echo dispatch (`postEvent` / `postEventFromISR`), 4 function hooks, 1 log sink, and compact opcodes (`H|P|W|A|R|D|C|`).
-  * **Sends up to higher kernels:** Multi-slot event subscribers, GPIO pin arbitration, runtime settings, NVS persistence, and Web UI.
-* **Use `ESP32-PluginKernalNano` (Nano — < 350 B SRAM) when:**
-  * You need **everything `Pico` does**, plus **multiple synchronous event subscribers** (up to 4 slots so local plugins can react *and* **`uart_nano.cpp`** can forward upstream simultaneously), **8 function hooks**, **2 log sinks**, and **numeric `E|` / `F|` event/fault reporting**—or a thin remote GPIO/opcode expander.
-  * **Sends up to higher kernels:** GPIO pin-collision tables, shared-bus mutexes, automatic boot-tier sorting, runtime settings, NVS persistence, and Web UI.
-* **Use `ESP32-PluginKernelEdge` (Edge — ~2.5–3 KB SRAM) when:**
-  * You need **everything `Nano` does**, plus **20-pin GPIO arbitration**, **shared-bus mutexes**, **self-healing pin-conflict auto-retry**, **automatic 5-tier boot sorting (`10 → 50`)**, **runtime settings (`varPtr` + Flash UI pointers)**, and **full `CAP_*` capability streaming** via **`uart_edge.cpp`**—with **0 kernel FreeRTOS tasks**.
-  * **Sends up to higher kernels:** Asynchronous FreeRTOS event queuing, early-boot log buffering, NVS persistence, and Web UI hosting.
-* **Use `ESP32-PluginKernelLite` (Lite — ~4–5 KB SRAM) when:**
-  * You need **everything `Edge` does**, plus an **asynchronous FreeRTOS event dispatcher (`lite_evt_task` + 24-slot queue)**, a **12-line early-boot log cache**, and **multi-hop satellite pass-through** via **`uart_lite.cpp`** so autonomous state machines never block slow serial/network sinks.
-  * **Sends up to `Main`:** NVS/Flash settings persistence (`storage.load`/`save`), remote satellite setting/telemetry hosting, and Web UI / stack diagnostics.
-* **Use `ESP32-PluginKernel` (Main — ~8–10 KB SRAM) when:**
-  * You need **everything `Lite` does**, plus **full UI metadata** (input steps, dropdown options, filter tags), **NVS storage integration**, **dynamic remote satellite hosting (`CAP_SET` / `CAP_TEL` via `uart_hub.cpp`)**, **runtime plugin enable/disable (`setPluginEnabled`)**, and **FreeRTOS task stack watermark diagnostics**.
+* **Tier 1 — `Pico` (`plugin_kernel_pico.cpp`):**
+  * Smallest static SRAM footprint for standalone leaves or peer-to-peer nodes (a single `Pico` is a valid network).
+  * Includes FNV-1a filtered `subscribeEvent(...)` + wildcard `subscribeAllEvents(...)`, `ownerIdx`-gated subs/hooks, `2` `dependsOn` slots, `H|...`, `Q`/`C|`, capability queries, and the raw one-hop relay seam.
+  * Remote GPIO opcodes (`P|`, `W|`, `A|`, `R|`, `D|`) live in `plugin_remote_gpio.cpp` instead of core; `E|`, `F|`, and `@hop` live in `pk_wire.hpp` / `pk_wire.cpp`.
+* **Tier 2 — `Nano` (+ `plugin_kernel_nano.cpp`):**
+  * Hardware-safe field node: adds `remoteOnly` `EventId` echo suppression (`8`), lazy shared-bus GPIO mutexes (`4` + `ScopedBusLock`), and tracked pin ISR cleanup (`4`) while keeping `kMaxPins == 0`.
+* **Tier 3 — `Edge` (+ `plugin_kernel_edge.cpp`):**
+  * Zero-kernel-task configurable node (`0` kernel FreeRTOS tasks; synchronous events).
+  * Adds 5-tier boot sorting (`10 -> 50`), `4` `dependsOn` slots, runtime `setPluginEnabled(...)` dependant cascade, `24`-entry named event table, `20`-pin arbitration, local settings (including `kernel.description`) + setting policies, local telemetry, and `CAP_*`.
+* **Tier 4 — `Lite` (+ `plugin_kernel_lite.cpp`):**
+  * Real-time / busy standalone node: adds the `24`-slot FreeRTOS event queue (`pk_lite_evt`), `IRAM_ATTR` `postEventFromISR(...)`, and opportunistic `storage.load` (once) / `storage.save` (`kLiteAutoSaveNvs`) hooks.
+* **Tier 5 — `Hub` (+ `plugin_kernel_hub.cpp`):**
+  * Fleet coordinator: adds `ChildId` leases (`touchRemoteChild`, `isChildOnline`, `markChildStale`), `pruneRemoteChild` vs. `forgetRemoteChild`, `dirty` remote writes + `ackRemoteSetting`, fleet counters (`getFleetSummary`), deterministic multi-Hub `ChildId` sharding (`isLocalHubOwner`), and `12` task stack watermarks.
+  * Adding a second `Hub` partitions children by `ChildId` (`16 -> 32` children, `48 -> 96` remote settings, `48 -> 96` remote telemetry across the pair) without mirroring SRAM.
 
-### 2. Kernel Variant Comparison
+### 2. Kernel Tier Comparison & Auto-Scaled Capacities
 
-| Feature / Capability | **Pico** (`ESP32-PluginKernelPico`) | **Nano** (`ESP32-PluginKernalNano`) | **Edge** (`ESP32-PluginKernelEdge`) | **Lite** (`ESP32-PluginKernelLite`) | **Main** (`ESP32-PluginKernel`) |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Superset Level** | Tier 1 (Base Subset) | Tier 2 (`Pico` + Multi-Sub & `E\|F\|`) | Tier 3 (`Nano` + Pins & `CAP_*`) | Tier 4 (`Edge` + Async Queue) | Tier 5 (`Lite` + Full Hub & NVS) |
-| **Paired UART Bridge** | `uart_pico.cpp` | `uart_nano.cpp` | `uart_edge.cpp` | `uart_lite.cpp` | `uart_hub.cpp` |
-| **Static RAM Footprint** | **~60 bytes** | **< 350 bytes** | **~2.5–3 KB** | **~4–5 KB** | **~8–10 KB** |
-| **Plugin Registry** | Intrusive Flash List (0 B/plugin) | Static Pointer Array (6 slots) | Sorted SRAM Table (12 slots) | Sorted SRAM Table (12 slots) | Sorted SRAM Table (20 slots) |
-| **Named Event Bus** | FNV-1a Hash + 1-Slot Sync + `sourceTag` | FNV-1a Hash + **4-Slot Sync** + `sourceTag` | **24-Event / 32-Sub Sync** + `sourceTag` | **24-Slot Async Queue** + `sourceTag` | **48-Slot Async Queue** + `sourceTag` |
-| **Function Hooks & Log Sinks** | 4 Hooks / 1 Log Sink | **8 Hooks / 2 Log Sinks** | **16 Hooks / 2 Log Sinks** | **16 Hooks / 2 Log Sinks** + Cache | **24 Hooks / 4 Log Sinks** + Cache |
-| **GPIO Pin Arbitration & Auto-Retry** | Offloaded / No-Op | Offloaded / No-Op | **20-Pin Table + Mutex + Auto-Retry** | **20-Pin Table + Mutex + Auto-Retry** | **32-Pin Table + Mutex + Auto-Retry** |
-| **Settings & Persistence** | Offloaded to Upstream | Offloaded to Upstream | `varPtr` + Flash UI Pointers | `varPtr` + Flash UI Pointers | **Full UI Metadata + NVS Hooks** |
-| **Remote Satellite Hosting & Diagnostics** | Offloaded to Upstream | Offloaded to Upstream | Offloaded to `Main` | Offloaded to `Main` | **Full `CAP_SET`/`CAP_TEL` + Stack Info** |
+| Constant / Capability | **1. `Pico`** | **2. `Nano`** | **3. `Edge`** | **4. `Lite`** | **5. `Hub`** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`kMaxPlugins`** | `4` | `8` | `12` | `16` | `20` |
+| **`kMaxEventSubs`** | `4` | `8` | `16` | `32` | `48` |
+| **`kMaxHooks`** | `4` | `8` | `16` | `20` | `24` |
+| **`kMaxLogSinks`** | `1` | `2` | `2` | `2` | `4` |
+| **`kBootLogSlots`** (static) | `6` (`64 B`) | `8` (`64 B`) | `10` (`128 B`) | `12` (`128 B`) | `14` (`128 B`) |
+| **`kMaxDeviceNameLen`** | `20` | `24` | `32` | `32` | `32` |
+| **`kMaxPluginDeps`** | `2` | `2` | `4` | `4` | `4` |
+| **`kMaxKernelExts`** | `4` | `6` | `8` | `10` | `12` |
+| **`kMaxEventPolicies` / `Setting`** | `2` / `0` | `2` / `0` | `4` / `4` | `4` / `4` | `4` / `4` |
+| **`kMaxRemoteOnlyEvents`** | `0` | `8` | `8` | `8` | `12` |
+| **`kMaxBusMutexes` / `TrackedIsrs`** | `0` / `0` | `4` / `4` | `6` / `8` | `8` / `10` | `8` / `12` |
+| **`kMaxPins`** (arbitration) | `0` | `0` | `20` | `24` | `28` |
+| **`kHasEventTable` / `kMaxEvents`** | `false` / `0` | `false` / `0` | `true` / `24` | `true` / `24` | `true` / `32` |
+| **Local Settings / Telemetry** | `0` / `0` | `0` / `0` | `24` / `16` | `32` / `24` | `48` / `32` |
+| **`kEventQueueLen`** | `0` (Sync) | `0` (Sync) | `0` (Sync) | `24` (`pk_lite_evt`) | `32` (`pk_lite_evt`) |
+| **Hub Remote (`Children`/`Set`/`Tel`)** | `0` / `0` / `0` | `0` / `0` / `0` | `0` / `0` / `0` | `0` / `0` / `0` | `16` / `48` / `48` |
+| **`kMaxTaskStacks`** | `0` | `0` | `0` | `0` | `12` |
+
+*(Tip: You can clamp down to a lower tier `1..5` without deleting files by setting `constexpr uint8_t kKernelTier = 1;` at the top of `plugin_kernel.hpp`. Local tier sets what one board guarantees alone; extra nodes scale partitioned load, not local table bounds.)*
+---
+
+## Writing Portable Plugins
+
+1. **Initialize bound C++ variables directly:** `exposeSetting(...)` returns `false` below `Edge` and leaves your variable untouched.
+2. **Declare `dependsOn(...)` explicitly:** `Pico` and `Nano` run registration order rather than `Edge`'s 5-tier boot sort.
+3. **Call `requireLocalTier(...)` first in `onRegister`:** Keep both tier gates at their `PICO` default unless the plugin truly has no standalone job.
+4. **Make `begin()` and `end()` re-entrant:** Clear timers, tasks, and pin claims in `end()`.
+5. **Never pass raw `fromLink` integers to `Hub`:** Normalize peer identity once with `makeChildId(transportTag, localAddr, out)`.
+
 ---
 
 ## Repository Structure
 
-Each kernel variant lives in its own standalone Arduino sketch folder under `kernels/` containing `plugin_kernel.hpp` so any `.cpp` file from `plugins/` compiles unchanged across all five folders:
-
 ```text
-├── README.md                                        # Project overview & strict superset ladder guide
-├── PLUGIN_RULES.md                                  # Mandatory architectural & Doxygen contract for Tier 1 plugins
-├── HARDWARE.md                                      # ESP32 board recommendations & GPIO/PSRAM wiring notes
-├── LICENSE                                          # AGPL-3.0 license
-├── kernels/                                         # Standalone Arduino sketch folders (Tier 0)
-│   ├── ESP32_PluginKernelPico/                      # [Tier 1: Pico] ~60-Byte Intrusive Flash Linked-List Kernel
-│   │   ├── README.md
-│   │   ├── ESP32_PluginKernelPico.ino               # Tier 0 entry point
-│   │   ├── plugin_kernel.hpp                        # Identical Tier 0 API contract
-│   │   └── plugin_kernel_pico.cpp                   # Tier 0 Pico implementation
-│   ├── ESP32_PluginKernalNano/                      # [Tier 2: Nano] < 350-Byte Multi-Sub & Proxy Kernel
-│   │   ├── README.md
-│   │   ├── ESP32_PluginKernalNano.ino               # Tier 0 entry point
-│   │   ├── plugin_kernel.hpp                        # Identical Tier 0 API contract
-│   │   └── plugin_kernel_nano.cpp                   # Tier 0 Nano implementation
-│   ├── ESP32_PluginKernelEdge/                      # [Tier 3: Edge] Zero-Task Pin-Arbitrated Satellite Kernel
-│   │   ├── README.md
-│   │   ├── ESP32_PluginKernelEdge.ino               # Tier 0 entry point
-│   │   ├── plugin_kernel.hpp                        # Identical Tier 0 API contract
-│   │   └── plugin_kernel_edge.cpp                   # Tier 0 Edge implementation
-│   ├── ESP32_PluginKernelLite/                      # [Tier 4: Lite] Async FreeRTOS Satellite Kernel
-│   │   ├── README.md
-│   │   ├── ESP32_PluginKernelLite.ino               # Tier 0 entry point
-│   │   ├── plugin_kernel.hpp                        # Identical Tier 0 API contract
-│   │   └── plugin_kernel_lite.cpp                   # Tier 0 Lite implementation
-│   └── ESP32_PluginKernel/                          # [Tier 5: Main] Full Primary Controller & Hub Kernel
-│       ├── README.md
-│       ├── ESP32_PluginKernel.ino                   # Tier 0 entry point: calls kernel.start() and deletes loopTask
-│       ├── plugin_kernel.hpp                        # Tier 0 Primary kernel API & configuration
-│       └── plugin_kernel.cpp                        # Tier 0 Primary kernel implementation
-└── plugins/                                         # Droppable Tier 1 plugin catalog
-    ├── README.md                                    # Full plugin catalog, boot tiers & recipes
-    ├── core/                                        # storage.cpp, logging.cpp, i2c_bus.cpp, spi_bus.cpp
-    ├── comms/                                       # uart_pico.cpp, uart_nano.cpp, uart_edge.cpp, uart_lite.cpp, uart_hub.cpp
-    ├── drivers/                                     # mpu6050.cpp, can_node.cpp, gpio_input.cpp, relay_out.cpp
-    ├── features/                                    # state_machine.cpp, heartbeat.cpp
-    └── interfaces/                                  # wifi_manager.cpp, web_ui.cpp, mqtt_bridge.cpp, ota_update.cpp
+├── ESP32_PluginKernel/                        # Unified Sketch Folder
+│   ├── README.md                              # Project overview & quick-start guide
+│   ├── PLUGIN_RULES.md                        # Architectural & Doxygen contract for Tier 1 plugins
+│   ├── HARDWARE.md                            # ESP32 board recommendations & GPIO/PSRAM wiring notes
+│   ├── ESP32_PluginKernel.ino                 # Calls kernel.start() and deletes loopTask
+│   ├── plugin_kernel.hpp                      # API, contiguous static_asserts, KernelOps & limits
+│   ├── plugin_kernel_pico.cpp                 # [Tier 1 Base] Core, FNV-1a events, relay & ChildId helpers
+│   ├── plugin_kernel_nano.cpp                 # [Tier 2 Overlay] remoteOnly flags, bus mutexes & tracked ISRs
+│   ├── plugin_kernel_edge.cpp                 # [Tier 3 Overlay] Boot sort, pin arbiter, settings, telemetry & CAP_*
+│   ├── plugin_kernel_lite.cpp                 # [Tier 4 Overlay] Async queue, ISR posting & storage hooks
+│   └── plugin_kernel_hub.cpp                  # [Tier 5 Overlay] ChildId hosting, leases, sharding & stack stats
+└── plugins/                                   # Tier 1 Droppable Plugin Library (Copy Any .cpp Into Sketch)
+    ├── README.md                              # Complete Tier 1 plugin catalog & quick recipes
+    ├── core/                                  # System persistence, logging & shared I2C/SPI bus arbiters
+    ├── comms/                                 # Wire helpers (pk_wire.hpp/.cpp) & transports (plugin_uart.cpp)
+    ├── drivers/                               # Hardware, GPIO (plugin_remote_gpio.cpp), CAN & sensors
+    ├── features/                              # Automation, timers & state machines
+    └── interfaces/                            # Wi-Fi, Web UI, MQTT & OTA interfaces
 ```
+
+### Understanding the 5 Plugin Folders (`plugins/`)
+
+Even though every plugin `.cpp` file compiles in the same `ESP32_PluginKernel/` sketch folder, grouping them into five subfolders clarifies each module's job:
+
+| Folder | Typical Boot Tier | Main Responsibility | Examples |
+| :--- | :---: | :--- | :--- |
+| **`core/`** | `STORAGE (10)`<br>`LOGGING (20)`<br>`DRIVER (30)` | **Foundation & Shared Resources:** Flash settings, log sinks, and shared bus setup. | `storage.cpp`, `logging.cpp`, `i2c_bus.cpp`, `spi_bus.cpp` |
+| **`drivers/`** | `DRIVER (30)` | **Physical Hardware & Sensors:** Pins, wire GPIO opcodes, PWM, ADC, and sensors. | `plugin_remote_gpio.cpp`, `mpu6050.cpp`, `can_node.cpp`, `relay_out.cpp` |
+| **`features/`** | `FEATURE (40)` | **Automation Logic:** Timers, rules, and state machines without driver internals. | `state_machine.cpp`, `heartbeat.cpp` |
+| **`comms/`** | `FEATURE (40)` | **Framing & Transports:** `E|`/`F|`/`@hop` framing plus UART, RS-485, or ESP-NOW links. | `pk_wire.hpp`, `pk_wire.cpp`, `plugin_uart.cpp` |
+| **`interfaces/`** | `INTERFACE (50)` | **Human & Cloud Endpoints:** Wi-Fi, Web UI, MQTT, and OTA (often Core `0`). | `wifi_manager.cpp`, `web_ui.cpp`, `mqtt_bridge.cpp`, `ota_update.cpp` |
+
+#### How Data Flows Between Layers
+1. **`core/`** starts first (`storage.cpp` loads saved values on `Lite`+, `logging.cpp` attaches a sink and replays static boot logs).
+2. **`drivers/`** claim pins, sample hardware, and post events (`BTN_PRESS`, `IMU_TILT`).
+3. **`features/`** react to events and invoke hooks on drivers.
+4. **`comms/`** exchange `H|...` / `CAP_*`, run `Q`/`C|` and `remote_gpio.line`, refresh `ChildId` leases, relay unhandled lines upstream when configured, and drain `kernel.reconcile()`.
+5. **`interfaces/`** expose local and `Hub`-hosted remote settings and telemetry.
 
 ---
 
@@ -156,20 +184,20 @@ Each kernel variant lives in its own standalone Arduino sketch folder under `ker
 1. **Install ESP32 Board Support:**
    * Open **File > Preferences** in the Arduino IDE and add the Espressif ESP32 board manager URL to *Additional Boards Manager URLs*.
    * Open **Tools > Board > Boards Manager**, search for **esp32** by Espressif Systems, and install (ESP32 Arduino Core 2.x or 3.x).
-2. **Choose Your Hardware & Kernel Variant:**
-   * Consult **[HARDWARE.md](./HARDWARE.md)** to match your ESP32 board (`ESP32-S3`, `WROVER-E`, `WROOM-32E`, `C6`, `C3`, `C2`, `H2`, or `S2`) to the best kernel tier.
-   * Open your chosen sketch folder inside `kernels/` (`ESP32_PluginKernelPico`, `ESP32_PluginKernalNano`, `ESP32_PluginKernelEdge`, `ESP32_PluginKernelLite`, or `ESP32_PluginKernel`).
+2. **Choose Your Hardware & Kernel Tier:**
+   * Check **[HARDWARE.md](./HARDWARE.md)** for board and pin guidance.
+   * Keep `plugin_kernel.hpp` + `plugin_kernel_pico.cpp` in `ESP32_PluginKernel/`, and add `_nano.cpp`, `_edge.cpp`, `_lite.cpp`, and/or `_hub.cpp` without skipping any lower tier.
 3. **Select Your Board & Partition Scheme:**
-   * Select **Tools > Board > ESP32 Arduino > ESP32 Dev Module** (for WROOM-32E/WROVER-E), **ESP32S3 Dev Module** (for ESP32-S3), or **ESP32C3 / ESP32C6 / ESP32H2 Dev Module** for RISC-V boards.
-   * Choose a partition scheme with OTA support (such as *Default 4MB with spiffs* or *Minimal SPIFFS*) if using wireless OTA updates.
+   * Select **Tools > Board > ESP32 Arduino > ESP32 Dev Module** (WROOM-32E/WROVER-E), **ESP32S3 Dev Module** (ESP32-S3), or **ESP32C3 / ESP32C6 / ESP32H2 Dev Module** (RISC-V).
+   * Pick an OTA partition scheme if using wireless updates.
 4. **Drop In Tier 1 Plugins:**
-   * Browse **[plugins/README.md](./plugins/README.md)** (and follow **[PLUGIN_RULES.md](./PLUGIN_RULES.md)**) and copy any `.cpp` Tier 1 plugin into your active `kernels/ESP32_PluginKernel*/` folder. It will auto-register via `DEFINE_PLUGIN(...)` before `setup()` runs.
+   * Follow **[PLUGIN_RULES.md](./PLUGIN_RULES.md)** and copy any `.cpp` (plus `pk_wire.hpp` when using `pk_wire.cpp`) into `ESP32_PluginKernel/`. `kernel.description` is configured via `setSettingFromString("kernel.description", ...)` on `Edge`+ rather than a sketch property.
 
 ---
 
 ## Contributing
 
-Contributions, bug reports, and new Tier 1 plugins are welcome. All contributions submitted to this repository are governed by the same **AGPL-3.0** license.
+Contributions, bug reports, and new Tier 1 plugins are welcome under the same **AGPL-3.0** license.
 
 1. Fork the repository
 2. Create a feature branch (`git checkout -b feature/my-plugin`)
