@@ -304,26 +304,19 @@ void applyLiteTier(KernelOps& ops, ContextOps& ctxOps) {
     replaceOp(ops.setSettingFromString, &liteSetSettingFromString, &s_prevSetSettingFromString);
 }
 
-/** @brief Tier 4 descriptor (`requiresExt = "edge"`, `isTier = true`). */
-const KernelExtension kLiteTierExt = {
+/** @brief Tier 4 descriptor (`requiresExt = "edge"`, outside `exts[]`). */
+const KernelTierOverlay kLiteTierExt = {
     "lite",
     "edge",
-    true,
     KernelTier::LITE,
     kLiteCoreName,
     kLiteDefaultName,
-    &applyLiteTier,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr
+    &applyLiteTier
 };
 
 /** @brief Registers `"lite"` before `kernel.start()` runs. */
 struct LiteAutoRegister {
-    LiteAutoRegister() { registerKernelExtension(kLiteTierExt); }
+    LiteAutoRegister() { registerKernelTier(kLiteTierExt); }
 };
 LiteAutoRegister s_liteAutoRegister;
 

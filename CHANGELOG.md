@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to the **ESP32-PluginKernel** family (`Pico`, `Nano`, `Edge`, `Lite`, and `Main`) and its Tier 1 plugin catalog are documented in this file.
+All notable changes to the **ESP32-PluginKernel** family (`Pico`, `Nano`, `Edge`, `Lite`, and `Hub`) and its Tier 1 plugin catalog are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com), and this project adheres to [Semantic Versioning](https://semver.org).
 
@@ -12,11 +12,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com), and this 
 * **Contiguous Tier Enforcement & Typed Overrides:**
   * Enforced `pico -> nano -> edge -> lite -> hub` with compile-time `static_assert` checks for skipped lower tiers.
   * Added typed `KernelOps` / `ContextOps` dispatch tables patched by tiers via `replaceOp(slot, replacement, prevOut)` (ignores `nullptr`).
-  * Added additive core extensions (`DEFINE_CORE_EXTENSION` + `requiresExt`) and `ALLOW` / `DENY` hooks (`addEventPolicy`, `addSettingPolicy`).
+  * Separated tier upgrades (`KernelTierOverlay` + `registerKernelTier(...)`) from additive core extensions (`DEFINE_CORE_EXTENSION` in `exts[kMaxKernelExts]`, `0` `kMaxPlugins` slots).
+  * Added `initExtensions()`, `beginExtensions()`, and `endExtensions()` plus `ALLOW` / `DENY` hooks (`addEventPolicy`, `addSettingPolicy`).
 * **Split Plugin Tier Gates & Dispatch Gating:**
   * Replaced single tier gating with `requireLocalTier(tier)` (on-chip) and `requireReachableTier(tier)` (`effectiveTier() = max(localTier(), networkTier())`), both defaulting to `PICO` and tightening monotonically.
   * Added boot-skip (with `WARN`, no slot consumed) when `localTier() < minLocalTier`.
-  * Added `ownerIdx` gating (`0xFF` = core/non-plugin) on subscribers and hooks, dependant-safe `end()` ordering, and deferred `kernel.reconcile()`.
+  * Updated `ctx.dependsOn(...)` to check active tiers and core extensions before started plugins.
+  * Added `ownerIdx` gating (`0xFF` = core/non-plugin) on subscribers and hooks, dependant-safe `end()` ordering, `markCapsDirty()`, and deferred `kernel.reconcile()`.
 * **Capability Queries & Raw One-Hop Relay:**
   * Added `hasLocalSettings()`, `hasLocalTelemetry()`, `hasAsyncEvents()`, and `canRelayUpstream()`.
   * Added `setUpstreamRelay(...)`, `relayToUpstream(fromLink, line, hopsLeft)`, and `RelayStatus` with local fallback.
@@ -25,23 +27,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com), and this 
 * **`Hub` Fleet Coordination & Sharding:**
   * Added transport-agnostic `ChildId` helpers (`makeChildId`, `formatChildKey`, `matchChildKey`), monotonic child leases (`touchRemoteChild`, `isChildOnline`, `markChildStale`), `pruneRemoteChild` vs. `forgetRemoteChild`, `dirty` remote writes + `ackRemoteSetting`, and `getFleetSummary`.
   * Added deterministic multi-Hub `ChildId` sharding (`HubPeer` + `isLocalHubOwner`) and split Hub remote caps (`16` children / `48` settings / `48` telemetry).
-* **Extracted Plugins & Wire Utilities:**
-  * Added `plugin_remote_gpio.cpp` (`P|`, `W|`, `A|`, `R|`, `D|` through `claimPin`), `pk_wire.hpp` / `pk_wire.cpp` (`E|`, `F|`, `@hop`), and `plugin_uart.cpp`.
+* **Extracted Plugins & Core Extensions:**
+  * Added `plugins/extensions/pk_wire.cpp` (`"pk_wire"`: `E|`, `F|`, `pk::pushHop`, `pk::popHop`, declared in `plugin_kernel.hpp`).
+  * Added `plugins/drivers/plugin_remote_gpio.cpp` (`P|`, `W|`, `A|`, `R|`, `D|` through `claimPin`).
+  * Added `plugins/comms/plugin_uart.cpp` (`ctx.dependsOn("pk_wire")` and `uart_down.<slot>` return routing).
 
 ### Changed
-* **Tier Naming & Sizing (`24` Constants):**
+* **Tier Naming, Folder Layout & Sizing (`24` Constants):**
   * Standardized Tier 5 as `Hub` (replacing `Main` in earlier notes).
+  * Renamed `plugins/core/` to `plugins/system/` and added `plugins/extensions/`.
   * Set static `kBootLogSlots` to `6 / 8 / 10 / 12 / 14` across `Pico..Hub` and `kMaxPluginDeps` to `2 / 2 / 4 / 4 / 4`.
-  * Chained `Edge`'s `attachPinISR` onto `Nano` via `prevOut` so exclusive pin claims run first.
+  * Chained `Edge`'s `attachPinISR` onto `Nano` via `prevOut` so exclusive pin claims run first, and cleared `missingDep` when disabling a parked plugin directly.
   * Guarded `Lite`'s `storage.load` to run once instead of reloading on `kernel.reconcile()` wakes.
-  * Emitted `WARN` logs on full core tables and returned `false` instead of overwriting slot `0` or faking success.
+  * Emitted `WARN` logs on full core tables, reserved tier names, and duplicate extensions, returning `false` instead of overwriting slot `0` or faking success.
 
 ### Removed
 * Removed `MeshDelegate` (replaced by raw relay + `Hub` `ChildId` hosting).
 * Removed `kernel.description` from `Pico` (moved to an `Edge`+ setting) and `LogStream` from core.
 * Removed GPIO opcodes (`P|`, `W|`, `A|`, `R|`, `D|`) from `handleRemoteLine` (core keeps `Q` and `C|`).
-* Moved `@hop` framing to `pk_wire.*`, UI hints (`optionsCsv`, `stepHint`, `filterTags`) out of core descriptors, `resolveSerial` out of core, and `E|` / `F|` out of `KernelOps`.
+* Moved `@hop` framing into `plugins/extensions/pk_wire.cpp` (no separate `pk_wire.hpp`), UI hints (`optionsCsv`, `stepHint`, `filterTags`) out of core descriptors, `resolveSerial` out of core, and `E|` / `F|` out of `KernelOps`.
 
+---
 
 ## - 2026-12-07
 

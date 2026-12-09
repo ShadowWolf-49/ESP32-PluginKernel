@@ -1,21 +1,24 @@
 /**
  * @file pk_wire.cpp
- * @brief Save 3 wire helpers (`E|`, `F|`, and `@hop` return-path framing).
+ * @brief Save 3 core extension (`"pk_wire"`) for `E|`, `F|`, and `@hop` framing.
  *
  * @details
- * Kept outside `plugin_kernel.hpp` so `Pico` through `Hub` stay transport-agnostic:
- * - `emitEventFrame` / `emitFaultFrame` format compact numeric frames.
- * - `pushHop` prepends a downstream `fromLink` as a frame travels upstream (`@2|...` -> `@1.2|...`).
- * - `popHop` strips one hop on the way back down so small nodes need no route table.
+ * Implements the `pk::emitEventFrame`, `pk::emitFaultFrame`, `pk::pushHop`, and `pk::popHop`
+ * declarations in `plugin_kernel.hpp`:
+ * - Uses `1` `kMaxKernelExts` slot (`0` `kMaxPlugins` slots, `0` `kMaxHooks` slots).
+ * - Plugins include only `"plugin_kernel.hpp"` and declare `ctx.dependsOn("pk_wire")`.
+ * - `pushHop` prepends a downstream `fromLink` moving upstream (`@2|...` -> `@1.2|...`).
+ * - `popHop` strips one hop moving downstream so small nodes need no route table.
  *
  * File Organization (Designed for Easy Learning):
  * - **SECTION 1: USER-CONFIGURABLE SETTINGS** — Edit buffer and hop limits here.
- * - **SECTION 2: OVERRIDES OF EARLIER TIER FUNCTIONS** — None; wire helpers never patch
- *   `KernelOps` or `ContextOps`.
- * - **SECTION 3: NEW CAPABILITIES ADDED HERE** — Numeric frame emitters and `@hop` stack helpers.
+ * - **SECTION 2: OVERRIDES OF EARLIER TIER FUNCTIONS** — None; core extensions never
+ *   patch `KernelOps` or `ContextOps`.
+ * - **SECTION 3: NEW CAPABILITIES ADDED HERE** — Numeric emitters, `@hop` helpers, and
+ *   extension registration.
  */
 
-#include "pk_wire.hpp"
+#include "plugin_kernel.hpp"
 #include <cstdlib>
 
 namespace {
@@ -27,11 +30,11 @@ namespace {
 /** @brief Fixed buffer size in bytes for `E|<id>|<val>` and `F|<code>|<arg>` frames. */
 constexpr size_t        kWireNumericFrameLen = 28;
 
-/** @brief Highest downstream `fromLink` slot allowed inside `@<link>` prefixes. */
+/** @brief Highest downstream `fromLink` slot accepted inside `@<link>` prefixes. */
 constexpr unsigned long kWireMaxHopLink      = 255UL;
 
 } // namespace
-namespace pk::wire {
+namespace pk {
 
 // ============================================================================
 // SECTION 2: OVERRIDES OF EARLIER TIER FUNCTIONS
@@ -39,19 +42,18 @@ namespace pk::wire {
 
 /**
  * @note Intentionally empty. Only contiguous kernel tiers (`nano`..`hub`) call
- *       `replaceOp(...)`. Transport framing sits beside the kernel instead of
- *       replacing kernel functions.
+ *       `replaceOp(...)`. Core extensions add capabilities beside the base tables.
  */
 
-} // namespace pk::wire
-namespace pk::wire {
+} // namespace pk
+namespace pk {
 
 // ============================================================================
 // SECTION 3: NEW CAPABILITIES ADDED HERE (`E|`, `F|`, and `@hop` Framing)
 // ============================================================================
 
 /**
- * @brief Formats and sends a compact numeric event frame (`E|<evtId>|<val>`).
+ * @brief Formats and sends `E|<evtId>|<val>` (default `val = 0` is in `plugin_kernel.hpp`).
  * @param sink Line output callback provided by the active transport plugin.
  * @param evtId Numeric event identifier.
  * @param val Signed 32-bit value associated with the event.
@@ -65,7 +67,7 @@ void emitEventFrame(CapabilitySinkFn sink, uint16_t evtId, int32_t val) {
 }
 
 /**
- * @brief Formats and sends a compact numeric fault frame (`F|<faultCode>|<arg>`).
+ * @brief Formats and sends `F|<faultCode>|<arg>` (default `arg = 0` is in `plugin_kernel.hpp`).
  * @param sink Line output callback provided by the active transport plugin.
  * @param faultCode Numeric fault identifier.
  * @param arg Optional signed 32-bit diagnostic value.
@@ -78,8 +80,8 @@ void emitFaultFrame(CapabilitySinkFn sink, uint16_t faultCode, int32_t arg) {
     sink(out);
 }
 
-} // namespace pk::wire
-namespace pk::wire {
+} // namespace pk
+namespace pk {
 
 /**
  * @brief Prepends `fromLink` onto `line` as traffic moves upstream.
@@ -103,8 +105,8 @@ bool pushHop(uint8_t fromLink, const char* line, char* out, size_t outLen) {
     return (n > 0) && (static_cast<size_t>(n) < outLen);
 }
 
-} // namespace pk::wire
-namespace pk::wire {
+} // namespace pk
+namespace pk {
 
 /**
  * @brief Strips the outermost hop from `@<link>.<rest>|<payload>` or `@<link>|<payload>`.
@@ -133,4 +135,6 @@ bool popHop(const char* line, uint8_t& outLink, char* outRest, size_t outRestLen
     return (n > 0) && (static_cast<size_t>(n) < outRestLen);
 }
 
-} // namespace pk::wire
+} // namespace pk
+
+DEFINE_CORE_EXTENSION(kPkWireExt, "pk_wire", "pico", nullptr, nullptr, nullptr);

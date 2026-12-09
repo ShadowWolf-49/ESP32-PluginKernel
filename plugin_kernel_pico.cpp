@@ -6,6 +6,7 @@
  * Welcome to Tier 1 (`Pico`), the base of the `pico -> nano -> edge -> lite -> hub` ladder!
  * Every higher tier builds on this file without deleting earlier functions:
  * - Starts at **`4` plugins / `4` subscribers / `4` hooks / `1` log sink / `6` boot log lines / `2` `dependsOn` slots**.
+ * - Keeps tier upgrades (`tierOverlays[4]`) separate from additive core extensions (`exts[kMaxKernelExts]`).
  * - Provides **buffered plugin registration**, **3-phase lifecycle** with dependant-safe teardown,
  *   **FNV-1a filtered + wildcard events**, **`ownerIdx`-gated subs & hooks**, and **`ALLOW`/`DENY` event policies**.
  * - Adds **split tier gates** (`requireLocalTier` / `requireReachableTier`), **capability queries**,
@@ -15,7 +16,7 @@
  * - **SECTION 1: USER-CONFIGURABLE SETTINGS FOR PICO** — Edit these variables to set the base defaults!
  * - **SECTION 2: BASE DISPATCH TABLES** — Initial `KernelOps` / `ContextOps` slots higher tiers patch via `replaceOp(...)`.
  * - **SECTION 3: CORE PICO CAPABILITIES** — Base features shared by all 5 tiers
- *   (extension chain resolution capped at `kActiveTier`, lifecycle, events, hooks, `H|...`, `Q`/`C|`, relay, and `ChildId`).
+ *   (tier overlays capped at `kActiveTier`, core extensions, lifecycle, events, hooks, `H|...`, `Q`/`C|`, relay, and `ChildId`).
  */
 
 #include "plugin_kernel.hpp"
@@ -76,7 +77,7 @@ namespace {
 // SECTION 3: CORE PICO CAPABILITIES (G1–G4)
 // ============================================================================
 
-/** @brief Registered tier overlay or additive kernel extension. */
+/** @brief Registered additive core extension (`0` `kMaxPlugins` slots). */
 struct ExtSlot {
     const KernelExtension* ext    = nullptr; ///< Static descriptor pointer
     bool                   active = false;   ///< True once active in the chain
@@ -88,7 +89,7 @@ struct PicoPlugin {
     char            uniqueName[24]       = {};               ///< Auto-numbered name
     KernelTier      minLocalTier         = KernelTier::PICO; ///< On-chip floor
     KernelTier      minReachableTier     = KernelTier::PICO; ///< Network-aware floor
-    const char*     deps[kMaxPluginDeps] = {};               ///< Required base plugin names
+    const char*     deps[kMaxPluginDeps] = {};               ///< Required extension or plugin names
     uint8_t         depCount             = 0;                ///< Active dependency count
     bool            registered           = false;            ///< True after `onRegister`
     bool            started              = false;            ///< Gates subs & hooks
@@ -119,42 +120,46 @@ struct BootLogEntry {
 
 /** @brief Complete static RAM state owned by Pico. */
 struct PicoState {
-    const char*      coreName                      = kPicoCoreName;
-    char             deviceName[kMaxDeviceNameLen] = {};
-    bool             nameReady                     = false;
-    KernelTier       localTier                     = KernelTier::PICO;
-    KernelTier       networkTier                   = static_cast<KernelTier>(0);
-    bool             tierDirty                     = false;
-    bool             capsDirty                     = false;
+    const char*              coreName                      = kPicoCoreName;
+    char                     deviceName[kMaxDeviceNameLen] = {};
+    bool                     nameReady                     = false;
+    KernelTier               localTier                     = KernelTier::PICO;
+    KernelTier               networkTier                   = static_cast<KernelTier>(0);
+    bool                     tierDirty                     = false;
+    bool                     capsDirty                     = false;
 
-    ExtSlot          exts[kMaxKernelExts]          = {};
-    uint8_t          extCount                      = 0;
-    bool             extsResolved                  = false;
+    const KernelTierOverlay* tierOverlays[4]               = {};
+    uint8_t                  tierOverlayCount              = 0;
+    ExtSlot                  exts[kMaxKernelExts]          = {};
+    uint8_t                  extCount                      = 0;
+    bool                     extsResolved                  = false;
+    bool                     extsInited                    = false;
+    bool                     extsBegun                     = false;
 
-    PluginManifest*  rawManifests[kMaxPlugins]     = {};
-    uint8_t          rawCount                      = 0;
+    PluginManifest*          rawManifests[kMaxPlugins]     = {};
+    uint8_t                  rawCount                      = 0;
 
-    PicoPlugin       plugins[kMaxPlugins]          = {};
-    uint8_t          pluginCount                   = 0;
-    PicoSub          subs[kMaxEventSubs]           = {};
-    uint8_t          subCount                      = 0;
-    PicoHook         hooks[kMaxHooks]              = {};
-    uint8_t          hookCount                     = 0;
+    PicoPlugin               plugins[kMaxPlugins]          = {};
+    uint8_t                  pluginCount                   = 0;
+    PicoSub                  subs[kMaxEventSubs]           = {};
+    uint8_t                  subCount                      = 0;
+    PicoHook                 hooks[kMaxHooks]              = {};
+    uint8_t                  hookCount                     = 0;
 
-    EventPolicyFn    eventPolicies[kMaxEventPolicies]                                  = {};
-    uint8_t          eventPolicyCount                                                  = 0;
-    SettingPolicyFn  settingPolicies[kMaxSettingPolicies > 0 ? kMaxSettingPolicies : 1] = {};
-    uint8_t          settingPolicyCount                                                = 0;
+    EventPolicyFn            eventPolicies[kMaxEventPolicies]                                  = {};
+    uint8_t                  eventPolicyCount                                                  = 0;
+    SettingPolicyFn          settingPolicies[kMaxSettingPolicies > 0 ? kMaxSettingPolicies : 1] = {};
+    uint8_t                  settingPolicyCount                                                = 0;
 
-    LogSinkFn        logSinks[kMaxLogSinks]        = {};
-    uint8_t          logSinkCount                  = 0;
-    BootLogEntry     bootLogs[kBootLogSlots]       = {};
-    uint8_t          bootLogCount                  = 0;
-    bool             bootLogsFlushed               = false;
+    LogSinkFn                logSinks[kMaxLogSinks]        = {};
+    uint8_t                  logSinkCount                  = 0;
+    BootLogEntry             bootLogs[kBootLogSlots]       = {};
+    uint8_t                  bootLogCount                  = 0;
+    bool                     bootLogsFlushed               = false;
 
-    RelayOutFn       upstreamRelay                 = nullptr;
-    CapabilitySinkFn lastCapSink                   = nullptr;
-    const char*      lastEvtName                   = "PK_EVT";
+    RelayOutFn               upstreamRelay                 = nullptr;
+    CapabilitySinkFn         lastCapSink                   = nullptr;
+    const char*              lastEvtName                   = "PK_EVT";
 };
 
 PicoState& state() {
@@ -221,10 +226,12 @@ bool isOwnerActive(uint8_t ownerIdx) {
 
 /**
  * @brief Returns the first unsatisfied dependency for `rec`, or `nullptr`.
+ * @details Checks active tiers/core extensions first, then started plugins.
  */
 const char* findMissingDep(const PicoPlugin& rec) {
     PicoState& st = state();
     for (uint8_t d = 0; d < rec.depCount; ++d) {
+        if (isExtensionActive(rec.deps[d])) continue;
         bool ok = false;
         for (uint8_t j = 0; j < st.pluginCount; ++j) {
             if (st.plugins[j].started && matchesDepName(st.plugins[j].uniqueName, rec.deps[d])) {
@@ -243,8 +250,8 @@ namespace pk {
 namespace {
 
 /**
- * @brief Activates contiguous tiers up to `kActiveTier`, then additive extensions.
- * @details Only `isTier == true` entries receive `apply(s_ops, s_ctxOps)`.
+ * @brief Activates contiguous tiers up to `kActiveTier`, then additive core extensions.
+ * @details Only `KernelTierOverlay` entries receive `apply(s_ops, s_ctxOps)`.
  */
 void resolveExtensionsOnce() {
     PicoState& st = state();
@@ -253,21 +260,18 @@ void resolveExtensionsOnce() {
     ensureTables();
 
     for (uint8_t rank = 2; rank <= kActiveTier; ++rank) {
-        for (uint8_t i = 0; i < st.extCount; ++i) {
-            const KernelExtension* e = st.exts[i].ext;
-            if (!e || st.exts[i].active || !e->isTier) continue;
-            if (static_cast<uint8_t>(e->tierLevel) != rank) continue;
-            if (!isExtensionActive(e->requiresExt)) continue;
+        for (uint8_t i = 0; i < st.tierOverlayCount; ++i) {
+            const KernelTierOverlay* t = st.tierOverlays[i];
+            if (!t || static_cast<uint8_t>(t->tierLevel) != rank) continue;
+            if (!isExtensionActive(t->requiresExt)) continue;
 
-            st.exts[i].active = true;
-            st.localTier = e->tierLevel;
-            if (e->coreName) st.coreName = e->coreName;
-            if (e->defaultName && e->defaultName[0] != '\0') {
-                std::strncpy(st.deviceName, e->defaultName, sizeof(st.deviceName) - 1);
+            st.localTier = t->tierLevel;
+            if (t->coreName) st.coreName = t->coreName;
+            if (t->defaultName && t->defaultName[0] != '\0') {
+                std::strncpy(st.deviceName, t->defaultName, sizeof(st.deviceName) - 1);
                 st.deviceName[sizeof(st.deviceName) - 1] = '\0';
             }
-            if (e->apply) e->apply(s_ops, s_ctxOps);
-            if (e->onActivate) e->onActivate();
+            if (t->apply) t->apply(s_ops, s_ctxOps);
         }
     }
 
@@ -276,7 +280,7 @@ void resolveExtensionsOnce() {
         progress = false;
         for (uint8_t i = 0; i < st.extCount; ++i) {
             const KernelExtension* e = st.exts[i].ext;
-            if (!e || st.exts[i].active || e->isTier) continue;
+            if (!e || st.exts[i].active) continue;
             if (!isExtensionActive(e->requiresExt)) continue;
             st.exts[i].active = true;
             if (e->onActivate) e->onActivate();
@@ -287,21 +291,42 @@ void resolveExtensionsOnce() {
     for (uint8_t i = 0; i < st.extCount; ++i) {
         const KernelExtension* e = st.exts[i].ext;
         if (!e || st.exts[i].active) continue;
-        if (e->isTier && static_cast<uint8_t>(e->tierLevel) > kActiveTier) {
-            writeLog("INFO", e->name ? e->name : "tier",
-                     "Clamped off by kActiveTier (%u)", static_cast<unsigned>(kActiveTier));
-            continue;
-        }
         writeLog("WARN", e->name ? e->name : "ext", "Parked: missing %s",
                  e->requiresExt ? e->requiresExt : "base");
     }
 }
 
+bool isTierName(const char* name) {
+    return name && (std::strcmp(name, "pico") == 0 ||
+                    std::strcmp(name, "nano") == 0 ||
+                    std::strcmp(name, "edge") == 0 ||
+                    std::strcmp(name, "lite") == 0 ||
+                    std::strcmp(name, "hub")  == 0);
+}
+
 } // namespace
+
+bool registerKernelTier(const KernelTierOverlay& tier) {
+    if (!tier.name || tier.name[0] == '\0') return false;
+    PicoState& st = state();
+    if (st.tierOverlayCount >= 4) return false;
+    st.tierOverlays[st.tierOverlayCount++] = &tier;
+    return true;
+}
 
 bool registerKernelExtension(const KernelExtension& ext) {
     if (!ext.name || ext.name[0] == '\0') return false;
+    if (isTierName(ext.name)) {
+        writeLog("WARN", "PK", "Reserved tier name: %s", ext.name);
+        return false;
+    }
     PicoState& st = state();
+    for (uint8_t i = 0; i < st.extCount; ++i) {
+        if (st.exts[i].ext && std::strcmp(st.exts[i].ext->name, ext.name) == 0) {
+            writeLog("WARN", "PK", "Duplicate extension: %s", ext.name);
+            return false;
+        }
+    }
     if (st.extCount >= kMaxKernelExts) {
         writeLog("WARN", "PK", "Extension table full (%u)", static_cast<unsigned>(kMaxKernelExts));
         return false;
@@ -312,7 +337,12 @@ bool registerKernelExtension(const KernelExtension& ext) {
 
 bool isExtensionActive(const char* extName) {
     if (!extName || extName[0] == '\0') return true;
-    if (std::strcmp(extName, "pico") == 0) return true;
+    const uint8_t cur = static_cast<uint8_t>(state().localTier);
+    if (std::strcmp(extName, "pico") == 0) return cur >= 1;
+    if (std::strcmp(extName, "nano") == 0) return cur >= 2;
+    if (std::strcmp(extName, "edge") == 0) return cur >= 3;
+    if (std::strcmp(extName, "lite") == 0) return cur >= 4;
+    if (std::strcmp(extName, "hub")  == 0) return cur >= 5;
     PicoState& st = state();
     for (uint8_t i = 0; i < st.extCount; ++i) {
         if (st.exts[i].active && st.exts[i].ext && std::strcmp(st.exts[i].ext->name, extName) == 0) {
@@ -371,6 +401,43 @@ void notifyEventExtensions(const Event& evt) {
             st.exts[i].ext->onEvent(evt);
         }
     }
+}
+
+void initExtensions() {
+    PicoState& st = state();
+    if (st.extsInited) return;
+    st.extsInited = true;
+    for (uint8_t i = 0; i < st.extCount; ++i) {
+        if (st.exts[i].active && st.exts[i].ext && st.exts[i].ext->onInit) {
+            st.exts[i].ext->onInit();
+        }
+    }
+}
+
+void beginExtensions() {
+    PicoState& st = state();
+    if (st.extsBegun) return;
+    st.extsBegun = true;
+    for (uint8_t i = 0; i < st.extCount; ++i) {
+        if (st.exts[i].active && st.exts[i].ext && st.exts[i].ext->onBegin) {
+            st.exts[i].ext->onBegin();
+        }
+    }
+}
+
+void endExtensions() {
+    PicoState& st = state();
+    if (!st.extsBegun) return;
+    st.extsBegun = false;
+    for (uint8_t i = st.extCount; i > 0; --i) {
+        if (st.exts[i - 1].active && st.exts[i - 1].ext && st.exts[i - 1].ext->onEnd) {
+            st.exts[i - 1].ext->onEnd();
+        }
+    }
+}
+
+void markCapsDirty() {
+    state().capsDirty = true;
 }
 
 } // namespace pk
@@ -433,20 +500,20 @@ esp_err_t picoInitAll() {
         }
     }
 
-    for (uint8_t i = 0; i < st.extCount; ++i) {
-        if (st.exts[i].active && st.exts[i].ext && st.exts[i].ext->onInit) st.exts[i].ext->onInit();
-    }
+    initExtensions();
     return overall;
 }
 
 /**
- * @brief Starts registered plugins whose `effectiveTier()` and `dependsOn(...)` are satisfied.
+ * @brief Starts active extensions once, then plugins whose tier and `dependsOn(...)` pass.
  */
 esp_err_t picoBeginAll() {
     PicoState& st = state();
     esp_err_t overall = ESP_OK;
     bool failed[kMaxPlugins] = {};
     bool progress = true;
+
+    beginExtensions();
 
     while (progress) {
         progress = false;
@@ -471,15 +538,11 @@ esp_err_t picoBeginAll() {
             }
         }
     }
-
-    for (uint8_t i = 0; i < st.extCount; ++i) {
-        if (st.exts[i].active && st.exts[i].ext && st.exts[i].ext->onBegin) st.exts[i].ext->onBegin();
-    }
     return overall;
 }
 
 /**
- * @brief Stops dependants before providers (reverse registration order breaks ties).
+ * @brief Stops dependants before providers, then runs extension `onEnd` in reverse order.
  */
 esp_err_t picoEndAll() {
     PicoState& st = state();
@@ -517,11 +580,7 @@ esp_err_t picoEndAll() {
         }
     }
 
-    for (uint8_t i = st.extCount; i > 0; --i) {
-        if (st.exts[i - 1].active && st.exts[i - 1].ext && st.exts[i - 1].ext->onEnd) {
-            st.exts[i - 1].ext->onEnd();
-        }
-    }
+    endExtensions();
     return overall;
 }
 

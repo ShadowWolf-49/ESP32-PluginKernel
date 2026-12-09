@@ -9,7 +9,8 @@
  *    the 24 tier-scaled limits (manual `kKernelTier` clamps down cleanly).
  * 3. Part 3 defines `replaceOp(...)` so higher-tier `.cpp` files overwrite function slots
  *    without ever deleting a function without a replacement.
- * 4. Parts 4–10 add types, dispatch tables, extensions, policies, `PluginContext`, and `kernel`.
+ * 4. Parts 4–10 add types, dispatch tables, tier overlays vs. core extensions, policies,
+ *    `PluginContext`, and `kernel`.
  */
 
 #pragma once
@@ -36,10 +37,29 @@ constexpr uint8_t kKernelTier = 0;
 
 /** @brief Default hop budget passed to `relayToUpstream(...)` when `hopsLeft` is omitted. */
 constexpr uint8_t kDefaultRelayHops = 6;
-constexpr bool kFileNano = __has_include("plugin_kernel_nano.cpp"); ///< True if Nano file exists
-constexpr bool kFileEdge = __has_include("plugin_kernel_edge.cpp"); ///< True if Edge file exists
-constexpr bool kFileLite = __has_include("plugin_kernel_lite.cpp"); ///< True if Lite file exists
-constexpr bool kFileHub  = __has_include("plugin_kernel_hub.cpp");  ///< True if Hub file exists
+#if __has_include("plugin_kernel_nano.cpp")
+constexpr bool kFileNano = true;  ///< True if Nano file exists
+#else
+constexpr bool kFileNano = false; ///< True if Nano file exists
+#endif
+
+#if __has_include("plugin_kernel_edge.cpp")
+constexpr bool kFileEdge = true;  ///< True if Edge file exists
+#else
+constexpr bool kFileEdge = false; ///< True if Edge file exists
+#endif
+
+#if __has_include("plugin_kernel_lite.cpp")
+constexpr bool kFileLite = true;  ///< True if Lite file exists
+#else
+constexpr bool kFileLite = false; ///< True if Lite file exists
+#endif
+
+#if __has_include("plugin_kernel_hub.cpp")
+constexpr bool kFileHub = true;   ///< True if Hub file exists
+#else
+constexpr bool kFileHub = false;  ///< True if Hub file exists
+#endif
 
 static_assert(!(kFileEdge || kFileLite || kFileHub) || kFileNano,
               "Missing plugin_kernel_nano.cpp (required by Edge/Lite/Hub)");
@@ -107,6 +127,7 @@ constexpr size_t kMaxTrackedIsrs      = (kActiveTier == 5) ? 12 : (kActiveTier =
 constexpr size_t kMaxRemoteChildren   = (kActiveTier == 5) ? 16 : 0;
 constexpr size_t kMaxRemoteSettings   = (kActiveTier == 5) ? 48 : 0;
 constexpr size_t kMaxRemoteTelemetry  = (kActiveTier == 5) ? 48 : 0;
+
 /**
  * @brief Replaces a kernel or context function pointer only when given a non-null replacement.
  * @details Refuses `nullptr` so higher tiers never leave empty holes in dispatch tables.
@@ -123,6 +144,7 @@ inline bool replaceOp(Fn& slot, Fn replacement, Fn* prevOut = nullptr) {
     slot = replacement;
     return true;
 }
+
 /**
  * @brief Clamps a FreeRTOS core ID so single-core chips (ESP32-C3/C6/S2) never fault.
  * @param requestedCore Desired core (`0`, `1`, or `tskNO_AFFINITY`).
@@ -415,28 +437,36 @@ struct ContextOps {
     bool (*registerTaskStack)(const char*, BaseType_t, TaskHandle_t)                 = nullptr;
 };
 /**
- * @brief Registration record for both contiguous tiers and additive core extensions.
- * @details Only `isTier == true` entries receive `apply(...)` to call `replaceOp(...)`.
+ * @brief Built-in contiguous tier overlay (`nano`..`hub`); never uses `kMaxKernelExts`.
  */
-struct KernelExtension {
-    const char* name        = nullptr;          ///< Unique name (`"nano"`, `"edge"`, or custom)
-    const char* requiresExt = nullptr;          ///< Prerequisite (`"pico"`, `"nano"`, etc.)
-    bool        isTier      = false;            ///< True only for built-in tier overlays
-    KernelTier  tierLevel   = KernelTier::PICO; ///< Tier rank when `isTier == true`
-    const char* coreName    = nullptr;          ///< Adopted only if this tier activates
-    const char* defaultName = nullptr;          ///< Adopted only if this tier activates
+struct KernelTierOverlay {
+    const char* name        = nullptr;          ///< `"nano"`, `"edge"`, `"lite"`, `"hub"`
+    const char* requiresExt = nullptr;          ///< `"pico"`, `"nano"`, `"edge"`, `"lite"`
+    KernelTier  tierLevel   = KernelTier::PICO; ///< Target tier rank
+    const char* coreName    = nullptr;          ///< Adopted on activation
+    const char* defaultName = nullptr;          ///< Adopted on activation
     void (*apply)(KernelOps& ops, ContextOps& ctxOps) = nullptr; ///< Tier-only overrides
-    void (*onActivate)()                              = nullptr; ///< Additive setup
-    void (*onInit)()                                  = nullptr; ///< Additive Phase 1 hook
-    void (*onBegin)()                                 = nullptr; ///< Additive Phase 2 hook
-    void (*onEnd)()                                   = nullptr; ///< Additive Phase 3 hook
-    void (*onEvent)(const Event& evt)                 = nullptr; ///< Additive event observer
-    void (*onSyncCaps)(CapabilitySinkFn sink)         = nullptr; ///< Additive capability emitter
 };
 
-/** @brief Registers a tier overlay or additive extension before `kernel.start()`. */
+/**
+ * @brief Additive core extension (`exts[kMaxKernelExts]`, `0` `kMaxPlugins` slots).
+ */
+struct KernelExtension {
+    const char* name        = nullptr; ///< Unique name (`"pk_wire"`, `"ui_schema"`, ...)
+    const char* requiresExt = nullptr; ///< Tier or extension prerequisite
+    void (*onActivate)()                      = nullptr; ///< Additive setup
+    void (*onInit)()                          = nullptr; ///< Additive Phase 1 hook
+    void (*onBegin)()                         = nullptr; ///< Additive Phase 2 hook
+    void (*onEnd)()                           = nullptr; ///< Additive Phase 3 hook
+    void (*onEvent)(const Event& evt)         = nullptr; ///< Additive event observer
+    void (*onSyncCaps)(CapabilitySinkFn sink) = nullptr; ///< Additive capability emitter
+};
+
+/** @brief Registers a contiguous tier upgrade (`nano`..`hub`) outside `exts[]`. */
+bool registerKernelTier(const KernelTierOverlay& tier);
+/** @brief Registers an additive core extension in `exts[kMaxKernelExts]`. */
 bool registerKernelExtension(const KernelExtension& ext);
-/** @brief Returns true when `extName` activated. */
+/** @brief Returns true when `extName` is an active tier or active core extension. */
 bool isExtensionActive(const char* extName);
 /** @brief Registers an `ALLOW`/`DENY` event policy hook. */
 bool addEventPolicy(EventPolicyFn fn);
@@ -448,6 +478,14 @@ bool checkEventPolicies(const Event& evt);
 bool checkSettingPolicies(const char* fullKey, const String& rawVal);
 /** @brief Notifies active additive `KernelExtension::onEvent` observers. */
 void notifyEventExtensions(const Event& evt);
+/** @brief Runs active extension `onInit()` hooks once at boot. */
+void initExtensions();
+/** @brief Runs active extension `onBegin()` hooks once before plugins start. */
+void beginExtensions();
+/** @brief Clears `extsBegun` and runs active extension `onEnd()` hooks in reverse order. */
+void endExtensions();
+/** @brief Flags capabilities dirty so `kernel.reconcile()` emits one `syncCapabilities`. */
+void markCapsDirty();
 
 /** @brief Static helper used by `DEFINE_CORE_EXTENSION(...)`. */
 struct AutoCoreExtension {
@@ -468,7 +506,7 @@ public:
     bool requireLocalTier(KernelTier tier);
     /** @brief Sets minimum `effectiveTier()` (defaults to `PICO`, tightens monotonically). */
     bool requireReachableTier(KernelTier tier);
-    /** @brief Declares a base plugin name that must be running before `begin()`. */
+    /** @brief Declares a core extension or base plugin name required before `begin()`. */
     bool dependsOn(const char* pluginName);
 
     /** @brief Registers an emitted event name (`remoteOnly` honored on `Nano`+). */
@@ -609,6 +647,12 @@ bool pruneRemoteChild(const ChildId& child);
 bool forgetRemoteChild(const ChildId& child);
 FleetSummary getFleetSummary(uint32_t lowStackBytes = 512);
 
+constexpr size_t kRelayLineLen = 192;
+void emitEventFrame(CapabilitySinkFn sink, uint16_t evtId, int32_t val = 0);
+void emitFaultFrame(CapabilitySinkFn sink, uint16_t faultCode, int32_t arg = 0);
+bool pushHop(uint8_t fromLink, const char* line, char* out, size_t outLen);
+bool popHop(const char* line, uint8_t& outLink, char* outRest, size_t outRestLen);
+
 /** @brief Read-only proxy for `kernel.coreName`. */
 struct CoreNameProxy {
     operator const char*() const { return getCoreName(); }
@@ -673,8 +717,7 @@ extern pk::PluginKernel kernel;
 
 #define DEFINE_CORE_EXTENSION(extSym, extName, reqExt, actFn, evtFn, capFn) \
     static const pk::KernelExtension extSym = {                              \
-        (extName), (reqExt), false, pk::KernelTier::PICO,                    \
-        nullptr, nullptr, nullptr,                                           \
+        (extName), (reqExt),                                                 \
         (actFn), nullptr, nullptr, nullptr, (evtFn), (capFn)                 \
     };                                                                       \
     static pk::AutoCoreExtension _PK_CONCAT(_sAutoExt_, __COUNTER__)(extSym)

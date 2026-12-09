@@ -160,6 +160,7 @@ bool edgeOwnerActive(uint8_t ownerIdx) {
 const char* edgeMissingDep(const EdgePlugin& rec) {
     if constexpr (kEnableEdgeFeatures) {
         for (uint8_t d = 0; d < rec.depCount; ++d) {
+            if (isExtensionActive(rec.deps[d])) continue;
             bool ok = false;
             for (uint8_t j = 0; j < s_edge.pluginCount; ++j) {
                 if (s_edge.plugins[j].started &&
@@ -287,16 +288,23 @@ esp_err_t edgeInitAll() {
             }
             s_edge.plugins[j + 1] = key;
         }
+
+        initExtensions();
         return overall;
     }
     return ESP_OK;
 }
 
+/**
+ * @brief Starts active core extensions once, then tier-sorted plugins whose deps pass.
+ */
 esp_err_t edgeBeginAll() {
     if constexpr (kEnableEdgeFeatures) {
         esp_err_t overall = ESP_OK;
         bool failed[kMaxPlugins] = {};
         bool progress = true;
+
+        beginExtensions();
 
         while (progress) {
             progress = false;
@@ -316,6 +324,7 @@ esp_err_t edgeBeginAll() {
                     rec.started     = true;
                     rec.hasConflict = false;
                     rec.conflictPin = -1;
+                    markCapsDirty();
                     progress        = true;
                 } else {
                     failed[i] = true;
@@ -331,6 +340,9 @@ esp_err_t edgeBeginAll() {
     return ESP_OK;
 }
 
+/**
+ * @brief Stops dependants before providers, then stops active core extensions in reverse.
+ */
 esp_err_t edgeEndAll() {
     if constexpr (kEnableEdgeFeatures) {
         esp_err_t overall = ESP_OK;
@@ -363,9 +375,12 @@ esp_err_t edgeEndAll() {
                 }
                 ctx.releaseAllPins();
                 rec.started = false;
+                markCapsDirty();
                 progress    = true;
             }
         }
+
+        endExtensions();
         return overall;
     }
     return ESP_OK;
@@ -796,6 +811,7 @@ void edgeStopDependants() {
                 ctx.releaseAllPins();
                 rec.started    = false;
                 rec.missingDep = miss;
+                markCapsDirty();
                 changed        = true;
             }
         }
@@ -809,14 +825,18 @@ bool edgeSetPluginEnabled(const char* pluginName, bool enabled) {
         rec->enabled = enabled;
         PluginContext ctx(rec->manifest);
 
-        if (!enabled && rec->started) {
-            rec->manifest->end(ctx);
-            ctx.releaseAllPins();
-            rec->started = false;
-            edgeStopDependants();
+        if (!enabled) {
+            rec->missingDep = nullptr;
+            if (rec->started) {
+                rec->manifest->end(ctx);
+                ctx.releaseAllPins();
+                rec->started = false;
+                markCapsDirty();
+                edgeStopDependants();
+            }
             return true;
         }
-        if (enabled && !rec->started) {
+        if (!rec->started) {
             return beginAllPlugins() == ESP_OK;
         }
         return true;
@@ -916,26 +936,19 @@ void applyEdgeTier(KernelOps& ops, ContextOps& ctxOps) {
     replaceOp(ctxOps.detachPinISR,         &edgeDetachPinISR,     &s_prevDetachPinISR);
 }
 
-/** @brief Tier 3 descriptor (`requiresExt = "nano"`, `isTier = true`). */
-const KernelExtension kEdgeTierExt = {
+/** @brief Tier 3 descriptor (`requiresExt = "nano"`, outside `exts[]`). */
+const KernelTierOverlay kEdgeTierExt = {
     "edge",
     "nano",
-    true,
     KernelTier::EDGE,
     kEdgeCoreName,
     kEdgeDefaultName,
-    &applyEdgeTier,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr
+    &applyEdgeTier
 };
 
 /** @brief Registers `"edge"` before `kernel.start()` runs. */
 struct EdgeAutoRegister {
-    EdgeAutoRegister() { registerKernelExtension(kEdgeTierExt); }
+    EdgeAutoRegister() { registerKernelTier(kEdgeTierExt); }
 };
 EdgeAutoRegister s_edgeAutoRegister;
 

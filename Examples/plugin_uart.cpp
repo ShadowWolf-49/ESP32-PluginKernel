@@ -4,7 +4,8 @@
  *
  * @details
  * Works on any tier (`Pico` through `Hub`) with no `#ifdef` tier forks:
- * - Reassembles `\n`-terminated lines without blocking.
+ * - Includes only `"plugin_kernel.hpp"` and declares `ctx.dependsOn("pk_wire")`.
+ * - Exposes `uart_down.<kUartLinkSlot>` so upstream `@hop` return frames pop one hop at a time.
  * - Parses peer tier from `H|...|tier` or `CAP_NODE|...|tier` and calls `reportNetworkTier(...)`.
  * - Runs core `Q` / `C|` first, then `remote_gpio.line`, then relays unhandled frames upstream
  *   only when `kUartIsUpstreamLink == true` (leave `false` between equal `Pico` peers).
@@ -14,12 +15,11 @@
  * - **SECTION 1: USER-CONFIGURABLE SETTINGS** — Edit pins, baud rate, link ID, and lease timeout.
  * - **SECTION 2: OVERRIDES OF EARLIER TIER FUNCTIONS** — None; plugins never patch
  *   `KernelOps` or `ContextOps`.
- * - **SECTION 3: NEW CAPABILITIES ADDED HERE** — Framing, handshake parsing, upstream relay,
- *   worker task, and re-entrant 3-phase lifecycle.
+ * - **SECTION 3: NEW CAPABILITIES ADDED HERE** — Framing, `@hop` return routing, handshake
+ *   parsing, upstream relay, worker task, and re-entrant 3-phase lifecycle.
  */
 
 #include "plugin_kernel.hpp"
-#include "pk_wire.hpp"
 #include <cstdlib>
 
 namespace {
@@ -37,7 +37,7 @@ constexpr int8_t      kUartRxPin          = 16;
 /** @brief ESP32 TX GPIO pin (`-1` keeps the core's default pin). */
 constexpr int8_t      kUartTxPin          = 17;
 
-/** @brief Transport-local slot prepended by `pk::wire::pushHop(...)`. */
+/** @brief Unique per-link slot used by `pk::pushHop(...)` and `uart_down.<slot>`. */
 constexpr uint8_t     kUartLinkSlot       = 1;
 /** @brief Short address text combined with `"uart"` into a `ChildId` (`"uart_1"`). */
 constexpr const char* kUartPeerAddr       = "1";
@@ -73,13 +73,14 @@ namespace {
 // SECTION 3: NEW CAPABILITIES ADDED HERE (Framing, Handshake, Task, Lifecycle)
 // ============================================================================
 
-volatile bool s_running        = false;
-TaskHandle_t  s_task           = nullptr;
-char          s_rxBuf[pk::wire::kRelayLineLen] = {};
-size_t        s_rxLen          = 0;
-uint64_t      s_lastRxMs       = 0;
-bool          s_peerAlive      = false;
-pk::ChildId   s_peerChild      = {};
+volatile bool s_running                  = false;
+TaskHandle_t  s_task                     = nullptr;
+char          s_rxBuf[pk::kRelayLineLen] = {};
+size_t        s_rxLen                    = 0;
+uint64_t      s_lastRxMs                 = 0;
+bool          s_peerAlive                = false;
+pk::ChildId   s_peerChild                = {};
+char          s_downHookName[20]         = {};
 
 /** @brief Monotonic uptime in milliseconds (`esp_timer_get_time() / 1000`). */
 uint64_t uartUptimeMs() {
@@ -109,12 +110,35 @@ pk::RelayStatus uartRelayUpstream(const pk::RelayFrame& frame) {
     if (!s_running || !s_peerAlive) return pk::RelayStatus::NO_UPSTREAM;
     if (frame.hopsLeft == 0) return pk::RelayStatus::HOP_LIMIT;
 
-    char routed[pk::wire::kRelayLineLen];
-    if (!pk::wire::pushHop(frame.fromLink, frame.line, routed, sizeof(routed))) {
+    char routed[pk::kRelayLineLen];
+    if (!pk::pushHop(frame.fromLink, frame.line, routed, sizeof(routed))) {
         return pk::RelayStatus::REJECTED;
     }
     uartSendLine(routed);
     return pk::RelayStatus::HANDLED_UPSTREAM;
+}
+
+/**
+ * @brief Writes a return-path payload out this link (`arg1 = const char* line`).
+ * @param arg1 Null-terminated line with one `@<link>` hop already stripped.
+ * @param arg2 Unused.
+ * @return `1` if sent; `0` if link is stopped or `line` is empty.
+ */
+uintptr_t uartSendDownstreamHook(uintptr_t arg1, uintptr_t arg2) {
+    (void)arg2;
+    const char* line = reinterpret_cast<const char*>(arg1);
+    if (!s_running || !line || !line[0]) return 0;
+    uartSendLine(line);
+    return 1;
+}
+
+/**
+ * @brief Formats `"uart_down.<kUartLinkSlot>"` into `out`.
+ * @param out Destination buffer.
+ * @param outLen Size of `out` in bytes.
+ */
+void formatDownstreamHookName(char* out, size_t outLen) {
+    std::snprintf(out, outLen, "uart_down.%u", static_cast<unsigned>(kUartLinkSlot));
 }
 
 } // namespace
@@ -146,13 +170,28 @@ namespace {
 
 /**
  * @brief Routes one complete line received from `kUartPort`.
- * @details Order: lease refresh -> handshake check -> core `Q`/`C|` -> `remote_gpio` -> relay.
+ * @details Order: `@hop` return -> lease refresh -> handshake -> `Q`/`C|` -> `remote_gpio` -> relay.
  * @param line Null-terminated line with `\r` and `\n` stripped.
  */
 void handleIncomingLine(const char* line) {
     if (!line || !line[0]) return;
     s_lastRxMs  = uartUptimeMs();
     s_peerAlive = true;
+
+    if (line[0] == '@') {
+        uint8_t nextLink = 0;
+        char nextLine[pk::kRelayLineLen];
+        if (!pk::popHop(line, nextLink, nextLine, sizeof(nextLine))) {
+            kernel.log("WARN", "uart", "Malformed @hop frame");
+            return;
+        }
+        char hookName[20];
+        std::snprintf(hookName, sizeof(hookName), "uart_down.%u", static_cast<unsigned>(nextLink));
+        if (pk::callFunction(hookName, reinterpret_cast<uintptr_t>(nextLine), 0, 0) == 0) {
+            kernel.log("WARN", "uart", "No downstream link %u", static_cast<unsigned>(nextLink));
+        }
+        return;
+    }
 
     if (s_peerChild.valid()) {
         pk::touchRemoteChild(s_peerChild); // no-op below Hub
@@ -220,10 +259,14 @@ void uartWorkerTask(void* arg) {
 namespace {
 
 /**
- * @brief Phase 1: builds this link's transport-agnostic `ChildId`.
- * @return `ESP_OK` if valid; `ESP_FAIL` if `kUartPeerAddr` has disallowed characters.
+ * @brief Phase 1: requires `"pk_wire"`, exposes `uart_down.<slot>`, builds `ChildId`.
+ * @param ctx Plugin capability handle.
+ * @return `ESP_OK` on success; `ESP_FAIL` if hook table is full or `ChildId` is invalid.
  */
-esp_err_t uartRegister(pk::PluginContext&) {
+esp_err_t uartRegister(pk::PluginContext& ctx) {
+    ctx.dependsOn("pk_wire");
+    formatDownstreamHookName(s_downHookName, sizeof(s_downHookName));
+    if (!ctx.exposeFunction(s_downHookName, &uartSendDownstreamHook)) return ESP_FAIL;
     return pk::makeChildId("uart", kUartPeerAddr, s_peerChild) ? ESP_OK : ESP_FAIL;
 }
 

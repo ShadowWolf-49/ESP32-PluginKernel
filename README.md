@@ -9,7 +9,7 @@ A deterministic, domain-blind **2-Tier Plugin Kernel Family** built for the **Ar
 Embedded projects get tangled fast when hardware drivers, state machines, NVS settings, logging, and web interfaces share global headers or block the same CPU core. `ESP32-PluginKernel` splits the build into two layers:
 
 * **Tier 0 (`plugin_kernel` — Base + Contiguous Overlays):** A domain-blind core with no hardcoded pins or application logic. Start with `plugin_kernel.hpp` + `plugin_kernel_pico.cpp`, then add `_nano.cpp`, `_edge.cpp`, `_lite.cpp`, and `_hub.cpp` in order. Missing a lower tier below a higher tier fails at compile time (`static_assert`), and higher tiers patch `KernelOps` / `ContextOps` through `replaceOp(...)` without removing a function unless they supply a typed replacement.
-* **Tier 1 (Droppable Plugins):** Self-contained `.cpp` modules that include `"plugin_kernel.hpp"` and register via `DEFINE_PLUGIN(...)` with no cross-includes and no `#ifdef` tier branches. Every plugin compiles cleanly on every tier: it runs, keeps compiled C++ defaults, or parks/boot-skips honestly.
+* **Tier 1 (Droppable Plugins & Core Extensions):** Self-contained `.cpp` modules that include only `"plugin_kernel.hpp"` with no cross-includes and no `#ifdef` tier branches. Plugins register via `DEFINE_PLUGIN(...)`; additive core extensions register via `DEFINE_CORE_EXTENSION(...)`.
 
 ---
 
@@ -22,7 +22,8 @@ Embedded projects get tangled fast when hardware drivers, state machines, NVS se
     2. **Section 2: Overrides of Earlier Tier Functions** — Explicit `replaceOp(...)` patches (plus `prevOut` chaining where tiers layer behavior).
     3. **Section 3: New Capabilities Added in This Tier** — Features introduced at that tier.
 * **Additive Core Extensions & `ALLOW` / `DENY` Policies:**
-  * Non-tier extensions use `DEFINE_CORE_EXTENSION(...)` with `requiresExt` and attach via lifecycle/event/capability hooks without mutating `KernelOps`.
+  * Tier upgrades use `registerKernelTier(...)` outside `exts[]`, so `kMaxKernelExts` (`4 / 6 / 8 / 10 / 12`) belongs to additive core extensions (`DEFINE_CORE_EXTENSION`).
+  * Core extensions use `0` `kMaxPlugins` slots, declare their `pk::` helpers in `plugin_kernel.hpp`, and satisfy `ctx.dependsOn("<ext>")`.
   * `addEventPolicy(...)` and `addSettingPolicy(...)` gate events and setting writes without replacing tier code.
 * **Portable Tier Gates & Honest Fallbacks:**
   * Plugins default to `PICO` for both `requireLocalTier(...)` (on-chip) and `requireReachableTier(...)` (`effectiveTier() = max(localTier(), networkTier())`).
@@ -37,7 +38,7 @@ Embedded projects get tangled fast when hardware drivers, state machines, NVS se
   * `Nano` adds lazy shared-bus GPIO mutexes (`ScopedBusLock`) and tracked ISR teardown.
   * `Edge` adds exclusive/shared pin claims (`purpose` labels) and chains `attachPinISR` onto `prevOut` so claims run first.
 * **Universal ESP32 Silicon Portability (Zero `#ifdef`):**
-  * Works across **ESP32, ESP32-S2, ESP32-S3, ESP32-C3, ESP32-C6, and ESP32-H2** with `resolveCore(...)` and `isValidGpio(...)` (board UART lookup lives in a separate helper header).
+  * Works across **ESP32, ESP32-S2, ESP32-S3, ESP32-C3, ESP32-C6, and ESP32-H2** with `resolveCore(...)` and `isValidGpio(...)` (board UART lookup lives in plugin config or an optional helper).
 * **Static Early-Boot Log Cache (`6 -> 8 -> 10 -> 12 -> 14` Lines):**
   * Built into `Pico` so all 5 tiers buffer startup lines before the first `registerLogSink(...)` replays them.
 ---
@@ -49,9 +50,10 @@ Embedded projects get tangled fast when hardware drivers, state machines, NVS se
 ```text
 +-----------------------------------------------------------------------------+
 
-|                    TIER 1: DROPPABLE FEATURE & HARDWARE PLUGINS             |
+|              TIER 1: DROPPABLE PLUGINS & CORE EXTENSIONS                    |
 |    (Uniform #include "plugin_kernel.hpp"; zero cross-includes or #ifdefs)   |
 |                                                                             |
+|  [extensions/]        DEFINE_CORE_EXTENSION (0 plugin slots)                |
 |  [Tier 10: STORAGE]   Persistence & state backup plugins                    |
 |  [Tier 20: LOGGING]   Serial, network, or ring-buffer log sink plugins      |
 |  [Tier 30: DRIVER]    Hardware buses, GPIO, PWM, ADC & sensor drivers       |
@@ -63,7 +65,7 @@ Embedded projects get tangled fast when hardware drivers, state machines, NVS se
 +-----------------------------------------------------------------------------+
 
 |              TIER 0: CONTIGUOUS DOMAIN-BLIND CORE KERNEL                    |
-|   ESP32_PluginKernel.ino  +  plugin_kernel.hpp  +  plugin_kernel_pico.cpp   |
+|   ESP32-PluginKernel.ino  +  plugin_kernel.hpp  +  plugin_kernel_pico.cpp   |
 |   Contiguous Overlays: _nano.cpp  ->  _edge.cpp  ->  _lite.cpp  -> _hub.cpp |
 +-----------------------------------------------------------------------------+
 ```
@@ -88,7 +90,7 @@ For ESP32 chip comparisons, board picks, and GPIO strapping/PSRAM notes, see **[
 * **Tier 1 — `Pico` (`plugin_kernel_pico.cpp`):**
   * Smallest static SRAM footprint for standalone leaves or peer-to-peer nodes (a single `Pico` is a valid network).
   * Includes FNV-1a filtered `subscribeEvent(...)` + wildcard `subscribeAllEvents(...)`, `ownerIdx`-gated subs/hooks, `2` `dependsOn` slots, `H|...`, `Q`/`C|`, capability queries, and the raw one-hop relay seam.
-  * Remote GPIO opcodes (`P|`, `W|`, `A|`, `R|`, `D|`) live in `plugin_remote_gpio.cpp` instead of core; `E|`, `F|`, and `@hop` live in `pk_wire.hpp` / `pk_wire.cpp`.
+  * Remote GPIO opcodes (`P|`, `W|`, `A|`, `R|`, `D|`) live in `plugin_remote_gpio.cpp` instead of core; `E|`, `F|`, and `@hop` live in the `"pk_wire"` core extension (`pk_wire.cpp`, `pk::pushHop` / `pk::popHop`).
 * **Tier 2 — `Nano` (+ `plugin_kernel_nano.cpp`):**
   * Hardware-safe field node: adds `remoteOnly` `EventId` echo suppression (`8`), lazy shared-bus GPIO mutexes (`4` + `ScopedBusLock`), and tracked pin ISR cleanup (`4`) while keeping `kMaxPins == 0`.
 * **Tier 3 — `Edge` (+ `plugin_kernel_edge.cpp`):**
@@ -142,6 +144,7 @@ For ESP32 chip comparisons, board picks, and GPIO strapping/PSRAM notes, see **[
 │   ├── README.md                              # Project overview & quick-start guide
 │   ├── PLUGIN_RULES.md                        # Architectural & Doxygen contract for Tier 1 plugins
 │   ├── HARDWARE.md                            # ESP32 board recommendations & GPIO/PSRAM wiring notes
+│   ├── LEARNING.md                            # C++ & ESP32 guide built around this codebase
 │   ├── ESP32_PluginKernel.ino                 # Calls kernel.start() and deletes loopTask
 │   ├── plugin_kernel.hpp                      # API, contiguous static_asserts, KernelOps & limits
 │   ├── plugin_kernel_pico.cpp                 # [Tier 1 Base] Core, FNV-1a events, relay & ChildId helpers
@@ -149,33 +152,39 @@ For ESP32 chip comparisons, board picks, and GPIO strapping/PSRAM notes, see **[
 │   ├── plugin_kernel_edge.cpp                 # [Tier 3 Overlay] Boot sort, pin arbiter, settings, telemetry & CAP_*
 │   ├── plugin_kernel_lite.cpp                 # [Tier 4 Overlay] Async queue, ISR posting & storage hooks
 │   └── plugin_kernel_hub.cpp                  # [Tier 5 Overlay] ChildId hosting, leases, sharding & stack stats
-└── plugins/                                   # Tier 1 Droppable Plugin Library (Copy Any .cpp Into Sketch)
-    ├── README.md                              # Complete Tier 1 plugin catalog & quick recipes
-    ├── core/                                  # System persistence, logging & shared I2C/SPI bus arbiters
-    ├── comms/                                 # Wire helpers (pk_wire.hpp/.cpp) & transports (plugin_uart.cpp)
-    ├── drivers/                               # Hardware, GPIO (plugin_remote_gpio.cpp), CAN & sensors
-    ├── features/                              # Automation, timers & state machines
-    └── interfaces/                            # Wi-Fi, Web UI, MQTT & OTA interfaces
+└── plugins/                                   # Copy any .cpp into ESP32_PluginKernel/
+    ├── README.md                              # Catalog & recipes
+    ├── extensions/                            # DEFINE_CORE_EXTENSION (0 plugin slots, 1 kMaxKernelExts slot)
+    │   └── pk_wire.cpp                        # "pk_wire": E|, F|, pk::pushHop / pk::popHop
+    ├── system/                                # Node services (persistence, log sinks, shared buses)
+    ├── comms/                                 # Link transports (ESP-NOW, RS-485, UART)
+    │   └── plugin_uart.cpp                    # Point-to-point UART link + @hop return routing
+    ├── drivers/                               # Hardware & wire I/O (sensors, relays, GPIO)
+    │   └── plugin_remote_gpio.cpp             # P|, W|, A|, R|, D| opcodes via claimPin(...)
+    ├── features/                              # Pure automation rules, timers & state machines
+    └── interfaces/                            # Human & cloud endpoints (Wi-Fi, Web UI, MQTT, OTA)
 ```
 
-### Understanding the 5 Plugin Folders (`plugins/`)
+### Understanding the 6 Plugin Folders (`plugins/`)
 
-Even though every plugin `.cpp` file compiles in the same `ESP32_PluginKernel/` sketch folder, grouping them into five subfolders clarifies each module's job:
+Even though every `.cpp` compiles in the same `ESP32_PluginKernel/` sketch folder, grouping them into six subfolders separates core extensions from node services and drivers:
 
-| Folder | Typical Boot Tier | Main Responsibility | Examples |
-| :--- | :---: | :--- | :--- |
-| **`core/`** | `STORAGE (10)`<br>`LOGGING (20)`<br>`DRIVER (30)` | **Foundation & Shared Resources:** Flash settings, log sinks, and shared bus setup. | `storage.cpp`, `logging.cpp`, `i2c_bus.cpp`, `spi_bus.cpp` |
-| **`drivers/`** | `DRIVER (30)` | **Physical Hardware & Sensors:** Pins, wire GPIO opcodes, PWM, ADC, and sensors. | `plugin_remote_gpio.cpp`, `mpu6050.cpp`, `can_node.cpp`, `relay_out.cpp` |
-| **`features/`** | `FEATURE (40)` | **Automation Logic:** Timers, rules, and state machines without driver internals. | `state_machine.cpp`, `heartbeat.cpp` |
-| **`comms/`** | `FEATURE (40)` | **Framing & Transports:** `E|`/`F|`/`@hop` framing plus UART, RS-485, or ESP-NOW links. | `pk_wire.hpp`, `pk_wire.cpp`, `plugin_uart.cpp` |
-| **`interfaces/`** | `INTERFACE (50)` | **Human & Cloud Endpoints:** Wi-Fi, Web UI, MQTT, and OTA (often Core `0`). | `wifi_manager.cpp`, `web_ui.cpp`, `mqtt_bridge.cpp`, `ota_update.cpp` |
+| Folder | Registration | Typical Boot Tier | Main Responsibility | Examples |
+| :--- | :--- | :---: | :--- | :--- |
+| **`extensions/`** | `DEFINE_CORE_EXTENSION` | Before plugins | **Core Add-Ons:** Extends kernel capabilities without spending a `kMaxPlugins` slot. | `pk_wire.cpp` (`"pk_wire"`), future `ext_ui_schema.cpp` |
+| **`system/`** | `DEFINE_PLUGIN` | `STORAGE (10)`<br>`LOGGING (20)`<br>`DRIVER (30)` | **Node Services:** Persistence, log sinks, and shared I2C/SPI bus setup. | `storage.cpp`, `logging.cpp`, `i2c_bus.cpp`, `spi_bus.cpp` |
+| **`drivers/`** | `DEFINE_PLUGIN` | `DRIVER (30)` | **Hardware & Pin I/O:** Claimed GPIOs, remote pin opcodes, PWM, ADC, and sensors. | `plugin_remote_gpio.cpp`, `mpu6050.cpp`, `can_node.cpp`, `relay_out.cpp` |
+| **`features/`** | `DEFINE_PLUGIN` | `FEATURE (40)` | **Automation Logic:** Timers, rules, and state machines without driver internals. | `state_machine.cpp`, `heartbeat.cpp` |
+| **`comms/`** | `DEFINE_PLUGIN` | `FEATURE (40)` | **Link Transports:** UART, RS-485, or ESP-NOW bridges (`ctx.dependsOn("pk_wire")` when needed). | `plugin_uart.cpp` |
+| **`interfaces/`** | `DEFINE_PLUGIN` | `INTERFACE (50)` | **Human & Cloud Endpoints:** Wi-Fi, Web UI, MQTT, and OTA (often Core `0`). | `wifi_manager.cpp`, `web_ui.cpp`, `mqtt_bridge.cpp`, `ota_update.cpp` |
 
 #### How Data Flows Between Layers
-1. **`core/`** starts first (`storage.cpp` loads saved values on `Lite`+, `logging.cpp` attaches a sink and replays static boot logs).
-2. **`drivers/`** claim pins, sample hardware, and post events (`BTN_PRESS`, `IMU_TILT`).
-3. **`features/`** react to events and invoke hooks on drivers.
-4. **`comms/`** exchange `H|...` / `CAP_*`, run `Q`/`C|` and `remote_gpio.line`, refresh `ChildId` leases, relay unhandled lines upstream when configured, and drain `kernel.reconcile()`.
-5. **`interfaces/`** expose local and `Hub`-hosted remote settings and telemetry.
+1. **`extensions/`** activate before plugins start (`pk_wire.cpp` satisfies `ctx.dependsOn("pk_wire")`).
+2. **`system/`** starts node services (`storage.cpp` loads saved values once on `Lite`+, `logging.cpp` attaches a sink and replays static boot logs).
+3. **`drivers/`** claim pins, sample hardware, execute remote GPIO opcodes, and post events (`BTN_PRESS`, `IMU_TILT`).
+4. **`features/`** react to events and invoke hooks on drivers.
+5. **`comms/`** exchange `H|...` / `CAP_*`, run `Q`/`C|` and `remote_gpio.line`, pop `@hop` return frames, refresh `ChildId` leases, relay unhandled lines upstream when configured, and drain `kernel.reconcile()`.
+6. **`interfaces/`** expose local and `Hub`-hosted remote settings and telemetry.
 
 ---
 
@@ -191,7 +200,7 @@ Even though every plugin `.cpp` file compiles in the same `ESP32_PluginKernel/` 
    * Select **Tools > Board > ESP32 Arduino > ESP32 Dev Module** (WROOM-32E/WROVER-E), **ESP32S3 Dev Module** (ESP32-S3), or **ESP32C3 / ESP32C6 / ESP32H2 Dev Module** (RISC-V).
    * Pick an OTA partition scheme if using wireless updates.
 4. **Drop In Tier 1 Plugins:**
-   * Follow **[PLUGIN_RULES.md](./PLUGIN_RULES.md)** and copy any `.cpp` (plus `pk_wire.hpp` when using `pk_wire.cpp`) into `ESP32_PluginKernel/`. `kernel.description` is configured via `setSettingFromString("kernel.description", ...)` on `Edge`+ rather than a sketch property.
+   * Follow **[PLUGIN_RULES.md](./PLUGIN_RULES.md)** and copy any `.cpp` into `ESP32_PluginKernel/` (include `plugins/extensions/pk_wire.cpp` for transports using `ctx.dependsOn("pk_wire")`). `kernel.description` is configured via `setSettingFromString("kernel.description", ...)` on `Edge`+ rather than a sketch property.
 
 ---
 

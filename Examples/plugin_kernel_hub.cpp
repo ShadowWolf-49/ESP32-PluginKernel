@@ -522,26 +522,19 @@ void applyHubTier(KernelOps& ops, ContextOps& ctxOps) {
     replaceOp(ctxOps.registerTaskStack,    &hubRegisterTaskStack);
 }
 
-/** @brief Tier 5 descriptor (`requiresExt = "lite"`, `isTier = true`). */
-const KernelExtension kHubTierExt = {
+/** @brief Tier 5 descriptor (`requiresExt = "lite"`, outside `exts[]`). */
+const KernelTierOverlay kHubTierExt = {
     "hub",
     "lite",
-    true,
     KernelTier::HUB,
     kHubCoreName,
     kHubDefaultName,
-    &applyHubTier,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr
+    &applyHubTier
 };
 
 /** @brief Registers `"hub"` before `kernel.start()` runs. */
 struct HubAutoRegister {
-    HubAutoRegister() { registerKernelExtension(kHubTierExt); }
+    HubAutoRegister() { registerKernelTier(kHubTierExt); }
 };
 HubAutoRegister s_hubAutoRegister;
 

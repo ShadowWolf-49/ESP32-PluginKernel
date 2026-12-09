@@ -357,26 +357,19 @@ void applyNanoTier(KernelOps& ops, ContextOps& ctxOps) {
     replaceOp(ctxOps.releaseAllPins,    &nanoReleaseAllPins, &s_prevReleaseAllPins);
 }
 
-/** @brief Tier 2 descriptor (`requiresExt = "pico"`, `isTier = true`). */
-const KernelExtension kNanoTierExt = {
+/** @brief Tier 2 descriptor (`requiresExt = "pico"`, outside `exts[]`). */
+const KernelTierOverlay kNanoTierExt = {
     "nano",
     "pico",
-    true,
     KernelTier::NANO,
     kNanoCoreName,
     kNanoDefaultName,
-    &applyNanoTier,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr
+    &applyNanoTier
 };
 
 /** @brief Registers `"nano"` before `kernel.start()` runs. */
 struct NanoAutoRegister {
-    NanoAutoRegister() { registerKernelExtension(kNanoTierExt); }
+    NanoAutoRegister() { registerKernelTier(kNanoTierExt); }
 };
 NanoAutoRegister s_nanoAutoRegister;
 
